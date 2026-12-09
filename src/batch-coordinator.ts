@@ -19,11 +19,13 @@ export type FrozenTranche = {
   allowedPaths: string[]; forbiddenPaths: string[]; maxAttempts: number;
 };
 export type SignedExistingWorkspace = {workspacePath:string;executionBranch:string;bindingSha256:string;initialCandidateDigest:string};
+export type StandingAuthority = {schema:'GACM_STANDING_WORKFLOW_V1';governanceCommit:string;governanceDigest:string;principalId:string};
 export type BatchPlan = {
   schema: 'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1';
   batchId: string; project: string; repository: string; startSha: string; approvedBranch: string;
   existingWorkspace?: SignedExistingWorkspace;
   businessDispatch?: 'BUSINESS_MCP_V1';
+  standingAuthority?: StandingAuthority;
   model: 'gpt-5.6-luna'; reasoningEffort: 'medium';
   maxExecutions: number; maxDurationSeconds: number; maxSessionDurationSeconds?: number;
   maxProviderSpendUsd: number; estimatedProviderSpendUsd?: number;
@@ -92,6 +94,17 @@ export function assertPlan(plan:BatchPlan):void {
   if(plan.businessDispatch==='BUSINESS_MCP_V1'&&(plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||
      plan.tranches.some(t=>!Array.isArray(t.forbiddenPaths)||!t.forbiddenPaths.includes('**'))))
     throw Error('BUSINESS_PILOT_READ_ONLY_ZERO_SPEND_REQUIRED');
+  if(plan.standingAuthority!==undefined){
+    const w=plan.standingAuthority;
+    if(!w||Object.keys(w).sort().join(',')!=='governanceCommit,governanceDigest,principalId,schema'||
+       w.schema!=='GACM_STANDING_WORKFLOW_V1'||!/^[a-f0-9]{40}$/.test(w.governanceCommit)||
+       !/^[a-f0-9]{64}$/.test(w.governanceDigest)||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(w.principalId)||
+       plan.businessDispatch!=='BUSINESS_MCP_V1'||plan.project!=='prysm'||!plan.existingWorkspace||
+       plan.maxExecutions!==2||plan.tranches.length!==2||plan.tranches.some(t=>t.maxAttempts!==1)||
+       plan.maxDurationSeconds>3600||(plan.maxSessionDurationSeconds??900)>600||
+       !/^standing-[a-z0-9][a-z0-9-]{1,80}[a-z0-9]$/.test(plan.approval.authorityRecord))
+      throw Error('STANDING_WORKFLOW_SCOPE_DENIED');
+  }
   const ids=new Set<string>();
   for(const t of plan.tranches){
     if(!t.id||ids.has(t.id)||!t.objective|| !/^[a-f0-9]{64}$/.test(t.verificationContractDigest)|| !/^[a-f0-9]{64}$/.test(t.executionRecipeDigest))
@@ -177,6 +190,11 @@ export class BatchCoordinator {
         if(checked.status!=='PASS'||checked.digest!==digest||checked.authorityId!==plan.approval.authorityRecord)
           return stop('APPROVAL_REVOKED_OR_DRIFT');
         await this.adapters.preflight(plan,s);
+        if(plan.standingAuthority){
+          const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
+          if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
+            return stop('STANDING_AUTHORITY_REVOKED_BEFORE_ACTION');
+        }
         s.phase=attempt===1?'EXECUTING':'REPAIRING';
         const opId=createHash('sha256').update(digest+':'+tranche.id+':'+attempt).digest('hex');
         s.inFlight={trancheId:tranche.id,operationId:opId};
@@ -200,6 +218,11 @@ export class BatchCoordinator {
            (s.lastCandidate&&s.lastCandidate.workspaceId!==receipt.candidate.workspaceId))
           return stop('WORKSPACE_OR_CANDIDATE_IDENTITY_DRIFT');
         if(receipt.status!=='EXECUTED')return stop('EXECUTOR_BLOCKED:'+(receipt.failureReason||'UNKNOWN'));
+        if(plan.standingAuthority){
+          const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
+          if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
+            return stop('STANDING_AUTHORITY_REVOKED_BEFORE_VERIFICATION');
+        }
         await this.adapters.verifyCandidateScope(plan,tranche,receipt);
         s.phase='VERIFYING';await this.store.save(s);
         const result=await this.adapters.verify(plan,tranche,receipt);
@@ -215,6 +238,11 @@ export class BatchCoordinator {
                cont.candidateChangeDigest!==receipt.candidate.changeDigest||!cont.evidenceRefs?.length||
                canonical(cont.acceptedTrancheIds)!==canonical(s.accepted.map(x=>x.trancheId)))
               return stop('ACCEPTED_TRANCHE_CURRENTNESS_FAILED');
+          }
+          if(plan.standingAuthority){
+            const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
+            if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
+              return stop('STANDING_AUTHORITY_REVOKED_BEFORE_ACCEPTANCE');
           }
           s.accepted.push({trancheId:tranche.id,runId:receipt.runId,workspaceId:receipt.candidate.workspaceId,
             changeDigest:receipt.candidate.changeDigest,evidenceRefs:result.evidenceRefs});

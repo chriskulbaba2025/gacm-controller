@@ -13,7 +13,8 @@ import {canonicalWorkspacePath,reconcileExecutionWorkspace,workspaceBindingPath,
 import {assertAuthorizedExpenditure,writeExpenditureReceipt} from './execution-budget.js';
 import {batchProofLocation} from './batch-proof.js';
 import {configuredBusinessTransport,consumeBusinessTicket} from './business-dispatch.js';
-import {frozenDigest} from './batch-coordinator.js';
+import {frozenDigest,assertPlan} from './batch-coordinator.js';
+import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
@@ -54,6 +55,7 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
  const dir=process.env.GACM_BATCH_APPROVAL_DIR,keyFile=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY_FILE;
  const key=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY||(keyFile?await readFile(keyFile,'utf8').catch(()=> ''):'');
  if(!dir||!key||!safeId.test(p.approval.authorityRecord))return {status:'HOLD' as const,authorityId:'',digest:''};
+ if(p.standingAuthority!==undefined)return verifyStandingApproval(p,digest,dir,key,process.env.GACM_BUSINESS_MCP_OWNER_ID||'',new Date(),batchStartedAt);
  try{
   const r=JSON.parse(await readFile(path.join(dir,p.approval.authorityRecord+'.json'),'utf8'));
   if(r.schema!=='GACM_SIGNED_BATCH_APPROVAL_V1'||r.status!=='APPROVED'||r.batchId!==p.batchId||
@@ -173,6 +175,13 @@ class LiveAdapters implements BatchAdapters{
  private recipes=new Map<string,Recipe>();
  private gates=new Map<string,ActionGate>();
  private authority:AuthorityHandoff|null=null;
+ private standingStartedAt:string|undefined;
+ private async assertStandingCurrent(p:BatchPlan){
+  if(!p.standingAuthority)return;
+  const a=await verifyBatchApproval(p,frozenDigest(p),this.standingStartedAt);
+  if(a.status!=='PASS'||a.authorityId!==p.approval.authorityRecord||a.digest!==frozenDigest(p))
+   throw Error('STANDING_AUTHORITY_REVOKED_OR_DRIFT');
+ }
  constructor(private plan:BatchPlan,private proof:string,private contractRoot:string,private authorityPath:string){}
  verifyApproval(p:BatchPlan,d:string,batchStartedAt?:string){return verifyBatchApproval(p,d,batchStartedAt);}
  private async contract(t:FrozenTranche){
@@ -201,6 +210,14 @@ class LiveAdapters implements BatchAdapters{
   const authority=await readCanonicalAuthority(this.authorityPath);
   if(this.authority&&this.authority.digest!==authority.digest)throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_DRIFT');
   this.authority=authority;
+  if(p.standingAuthority){
+   this.standingStartedAt=s.startedAt;
+   if(authority.commit!==p.standingAuthority.governanceCommit||authority.digest!==p.standingAuthority.governanceDigest)
+    throw Error('STANDING_GOVERNANCE_SCOPE_DRIFT');
+   const head=await git(projectConfig('gacm').root,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+   if(head.split(/\s+/)[0]!==p.standingAuthority.governanceCommit)throw Error('STANDING_GOVERNANCE_CURRENTNESS_HOLD');
+   await this.assertStandingCurrent(p);
+  }
   const project=p.project as ProjectKey;
   if(!Object.hasOwn(PROJECTS,project)||!sameRemote(projectConfig(project).expectedRemote,p.repository))
     throw Error('UNAPPROVED_PROJECT_OR_REMOTE');
@@ -262,6 +279,7 @@ class LiveAdapters implements BatchAdapters{
   const finalFile=path.join(this.proof,runId+'-final.txt');
   if(!this.authority)throw Error('CANONICAL_GOVERNANCE_HANDOFF_MISSING');
   const prompt=buildCodexPrompt(p,t,attempt,this.failure.get(t.id),mode,this.authority);
+  await this.assertStandingCurrent(p);
   const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',p.model,
     '-c','model_reasoning_effort="medium"','--sandbox',p.businessDispatch==='BUSINESS_MCP_V1'?'read-only':'workspace-write','-c','windows.sandbox="unelevated"',
     '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',
@@ -286,6 +304,7 @@ class LiveAdapters implements BatchAdapters{
   const contract=this.contracts.get(t.id)||await this.contract(t);
   const refs:string[]=[];
   for(const c of contract.checks){
+   await this.assertStandingCurrent(this.plan);
    const before=await snapshot(this.worktree,this.plan.startSha);
    const exe=process.platform==='win32'&&c.executable==='npm'?process.execPath:c.executable;
    const args=process.platform==='win32'&&c.executable==='npm'?
@@ -334,6 +353,7 @@ class LiveAdapters implements BatchAdapters{
 }
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
 export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown):Promise<BatchState>{
+ assertPlan(plan);
  if(!Object.hasOwn(PROJECTS,plan.project))throw Error('UNKNOWN_PROJECT');
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
  const {root,proofDirectory:proof,stateDirectory}=batchProofLocation(plan.project as ProjectKey,plan.batchId);
@@ -343,6 +363,10 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
    const approval=await verifyBatchApproval(plan,frozenDigest(plan));
    if(approval.status!=='PASS'||approval.authorityId!==plan.approval.authorityRecord)throw Error('BATCH_HUMAN_APPROVAL_NOT_VERIFIED');
    await consumeBusinessTicket(plan,dispatchAssertion,await configuredBusinessTransport());
+  }
+  if(plan.standingAuthority){
+   const prior=await new JsonBatchStateStore(stateDirectory).load(plan.batchId);
+   await claimStandingInvocation(plan,projectConfig('gacm').proofRoot,proof,prior);
   }
   await mkdir(proof,{recursive:true});
   await writeExpenditureReceipt(proof,plan.maxProviderSpendUsd);

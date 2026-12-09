@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - activation/charter-business-mcp-20261209
+      - activation/standing-workflow-20261209
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +24,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run batch:selftest
+      - run: npx tsx --test src/standing-approval-selftest.ts
       - run: npm run batch:live:selftest
       - run: npm run batch:status -- sandbox missing-batch
       - run: npm run result:selftest
