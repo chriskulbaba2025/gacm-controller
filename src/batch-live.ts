@@ -8,7 +8,8 @@ import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type B
   type Candidate,type FrozenTranche,type ExecutionReceipt,type VerificationReceipt} from './batch-coordinator.js';
 import {acquireExecutionLock} from './execution-lock.js';
 import {ActionGate,recipeDigest,validateRecipe,type Recipe} from './batch-action-gate.js';
-import {CODEX_CLI_JS,PROJECTS,projectConfig,type ProjectKey} from './config.js';
+import {CODEX_CLI_JS,batchProjectConfig,projectConfig} from './config.js';
+import {attachedBatchStorage,inspectProjectAttachment} from './project-authority-registry.js';
 import {canonicalWorkspacePath,reconcileExecutionWorkspace,workspaceBindingPath,type WorkspaceBinding} from './workspace-bootstrap.js';
 import {assertAuthorizedExpenditure,writeExpenditureReceipt} from './execution-budget.js';
 import {batchProofLocation} from './batch-proof.js';
@@ -53,8 +54,15 @@ async function git(cwd:string,...args:string[]){
  return r.stdout.trim();
 }
 export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStartedAt?:string){
- const dir=process.env.GACM_BATCH_APPROVAL_DIR,keyFile=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY_FILE;
- const key=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY||(keyFile?await readFile(keyFile,'utf8').catch(()=> ''):'');
+ let dir=process.env.GACM_BATCH_APPROVAL_DIR,keyFile=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY_FILE;
+ let key=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY||(keyFile?await readFile(keyFile,'utf8').catch(()=> ''):'');
+ if(p.projectAttachmentDigest){
+  try{
+   batchProjectConfig(p.project,p);
+   const storage=attachedBatchStorage();
+   dir=storage.approvals;key=await readFile(storage.key,'utf8');
+  }catch{return {status:'HOLD' as const,authorityId:'',digest:''};}
+ }
  if(!dir||!key||!safeId.test(p.approval.authorityRecord))return {status:'HOLD' as const,authorityId:'',digest:''};
  if(p.standingAuthority!==undefined)return verifyStandingApproval(p,digest,dir,key,process.env.GACM_BUSINESS_MCP_OWNER_ID||'',new Date(),batchStartedAt);
  try{
@@ -135,8 +143,8 @@ export async function snapshot(root:string,startSha:string){
 /** Read-only adoption of an existing manual binding; never creates or rewrites a worktree. */
 export async function validateSignedExistingWorkspace(p:BatchPlan):Promise<WorkspaceBinding>{
  const w=p.existingWorkspace;
- if(!w||!Object.hasOwn(PROJECTS,p.project)||!path.isAbsolute(w.workspacePath))throw Error('SIGNED_WORKSPACE_REQUIRED');
- const cfg=projectConfig(p.project as ProjectKey), workspace=path.resolve(w.workspacePath);
+ if(!w||!path.isAbsolute(w.workspacePath))throw Error('SIGNED_WORKSPACE_REQUIRED');
+ const cfg=batchProjectConfig(p.project,p), workspace=path.resolve(w.workspacePath);
  const norm=canonicalWorkspacePath;
  if(!sameRemote(cfg.expectedRemote,p.repository)||norm(workspace)===norm(cfg.root)||
     !norm(workspace).startsWith(norm(cfg.executionRoot)+'\\')||
@@ -178,10 +186,10 @@ class LiveAdapters implements BatchAdapters{
  private authority:AuthorityHandoff|null=null;
  private standingStartedAt:string|undefined;
  private async assertStandingCurrent(p:BatchPlan){
-  if(!p.standingAuthority)return;
+  if(!p.standingAuthority&&!p.projectAttachmentDigest)return;
   const a=await verifyBatchApproval(p,frozenDigest(p),this.standingStartedAt);
   if(a.status!=='PASS'||a.authorityId!==p.approval.authorityRecord||a.digest!==frozenDigest(p))
-   throw Error('STANDING_AUTHORITY_REVOKED_OR_DRIFT');
+   throw Error(p.standingAuthority?'STANDING_AUTHORITY_REVOKED_OR_DRIFT':'ATTACHED_AUTHORITY_REVOKED_OR_DRIFT');
  }
  constructor(private plan:BatchPlan,private proof:string,private contractRoot:string,private authorityPath:string){}
  verifyApproval(p:BatchPlan,d:string,batchStartedAt?:string){return verifyBatchApproval(p,d,batchStartedAt);}
@@ -192,7 +200,7 @@ class LiveAdapters implements BatchAdapters{
   this.contracts.set(t.id,x);return x;
  }
  private async loadRecipe(t:FrozenTranche){
-  const dir=process.env.GACM_BATCH_RECIPE_DIR;
+  const dir=this.plan.projectAttachmentDigest?attachedBatchStorage().recipes:process.env.GACM_BATCH_RECIPE_DIR;
   if(!safeId.test(t.id)||!dir)throw Error('EXECUTION_RECIPE_NOT_CONNECTED');
   const r=JSON.parse(await readFile(path.join(dir,t.id+'.json'),'utf8')) as Recipe;
   validateRecipe(r,t.id);
@@ -201,6 +209,7 @@ class LiveAdapters implements BatchAdapters{
  }
  private async identity(){
   if(!this.binding)throw Error('NO_BATCH_WORKTREE');
+  batchProjectConfig(this.plan.project,this.plan);
   const [r,b,shaAtHead]=await Promise.all([git(this.worktree,'remote','get-url','origin'),
    git(this.worktree,'branch','--show-current'),git(this.worktree,'rev-parse','HEAD')]);
   if(!sameRemote(r,this.plan.repository)||b!==this.binding.executionBranch||shaAtHead!==this.plan.startSha||
@@ -219,14 +228,26 @@ class LiveAdapters implements BatchAdapters{
    if(head.split(/\s+/)[0]!==p.standingAuthority.governanceCommit)throw Error('STANDING_GOVERNANCE_CURRENTNESS_HOLD');
    await this.assertStandingCurrent(p);
   }
-  const project=p.project as ProjectKey;
-  if(!Object.hasOwn(PROJECTS,project)||!sameRemote(projectConfig(project).expectedRemote,p.repository))
-    throw Error('UNAPPROVED_PROJECT_OR_REMOTE');
+  const project=p.project;
+  const cfg=batchProjectConfig(project,p);
+  if(!sameRemote(cfg.expectedRemote,p.repository))throw Error('UNAPPROVED_PROJECT_OR_REMOTE');
+  if(p.projectAttachmentDigest){
+   this.standingStartedAt=s.startedAt;
+   if(authority.commit!==p.governanceCommit||authority.digest!==p.governanceDigest)
+    throw Error('ATTACHED_GOVERNANCE_SCOPE_DRIFT');
+   const governanceHead=await git(cfg.root,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+   if(governanceHead.split(/\s+/)[0]!==p.governanceCommit)throw Error('ATTACHED_GOVERNANCE_CURRENTNESS_HOLD');
+   await git(cfg.root,'check-ref-format','refs/heads/'+p.approvedBranch);
+   const [remote,remoteHead]=await Promise.all([
+    git(cfg.root,'remote','get-url','origin'),git(cfg.root,'ls-remote','origin','refs/heads/'+p.approvedBranch)]);
+   if(!sameRemote(remote,p.repository)||remoteHead.split(/\s+/)[0]!==p.startSha)
+    throw Error('ATTACHED_REPOSITORY_CURRENTNESS_HOLD');
+   await this.assertStandingCurrent(p);
+  }
   if(p.existingWorkspace){
    this.binding=await validateSignedExistingWorkspace(p);
    this.worktree=path.resolve(p.existingWorkspace.workspacePath);
   }else if(!this.binding){
-   const cfg=projectConfig(project);
    if(s.lastCandidate){
     // Persisted accepted/failed candidate must resume in the same dirty worktree.
     // Never reset/stash it or bootstrap a clean replacement after a restart.
@@ -352,12 +373,23 @@ class LiveAdapters implements BatchAdapters{
    acceptedTrancheIds:ids,evidenceRefs:refs};
  }
 }
+/** Read-only planning input; neither attachment nor discovery authorizes execution. */
+export async function inspectAttachedBatchProject(project:string,branch?:string){
+ const projectInfo=await inspectProjectAttachment(project,branch);
+ const authority=await readCanonicalAuthority(attachedBatchStorage().authority);
+ const head=await git(projectInfo.repositoryRoot,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+ if(head.split(/\s+/)[0]!==authority.commit)throw Error('ATTACHED_GOVERNANCE_CURRENTNESS_HOLD');
+ return {...projectInfo,governanceCommit:authority.commit,governanceDigest:authority.digest};
+}
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
 export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown):Promise<BatchState>{
  assertPlan(plan);
- if(!Object.hasOwn(PROJECTS,plan.project))throw Error('UNKNOWN_PROJECT');
+ batchProjectConfig(plan.project,plan);
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
- const {root,proofDirectory:proof,stateDirectory}=batchProofLocation(plan.project as ProjectKey,plan.batchId);
+ const {root,proofDirectory:proof,stateDirectory}=batchProofLocation(plan.project,plan.batchId);
+ const storage=plan.projectAttachmentDigest?attachedBatchStorage():undefined;
+ if(storage&&canonicalWorkspacePath(storage.proof)!==canonicalWorkspacePath(projectConfig('gacm').proofRoot))
+  throw Error('ATTACHED_GLOBAL_LOCK_ROOT_MISMATCH');
  if(plan.standingAuthority)await assertTrustedStandingStorage(root,projectConfig('gacm').proofRoot);
  const release=await acquireExecutionLock(projectConfig('gacm').proofRoot,'batch-'+plan.batchId);
  try{
@@ -376,8 +408,8 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   const current=await readFile(planFile,'utf8').catch(e=>{if(e.code==='ENOENT')return null;throw e;});
   if(current!==null&&current!==body)throw Error('FROZEN_PLAN_CHANGED');
   if(current===null)await writeFile(planFile,body,{flag:'wx'});
-  const authorityPath=process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
-  const adapter=new LiveAdapters(plan,proof,process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
+  const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
+  const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
   return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory)).run(plan);
  }finally{await release();}
 }

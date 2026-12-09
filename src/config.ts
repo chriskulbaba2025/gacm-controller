@@ -1,6 +1,8 @@
 import "dotenv/config";
 import path from "node:path";
 import {trustedProofRoot} from "./trusted-storage.js";
+import {readProjectAttachment,attachedBatchStorage,sameProjectRemote} from "./project-authority-registry.js";
+import type {BatchPlan} from "./batch-coordinator.js";
 
 export type ProjectKey = "prysm" | "gacm" | "sandbox" | "analytics";
 export type GacmRepositoryRole = "GACM_GOVERNANCE" | "GACM_APPLICATION";
@@ -121,6 +123,24 @@ export const WEBHOOK_URL = process.env.PRYSM_GACM_N8N_WEBHOOK_URL || "";
 
 export function projectConfig(project: ProjectKey): ProjectConfig {
   return PROJECTS[project];
+}
+
+/** Resolve a registered project only at the signed sequential-batch boundary.
+ * Legacy single-run/Telegram project scopes remain unchanged. */
+export type BatchProjectConfig = Omit<ProjectConfig,"key"> & {key:string};
+export function batchProjectConfig(project:string,plan?:BatchPlan):BatchProjectConfig {
+  if(plan && plan.project!==project)throw Error("BATCH_PROJECT_ID_MISMATCH");
+  if(Object.hasOwn(PROJECTS,project)){
+    if(plan?.projectAttachmentDigest!==undefined)throw Error("BUILTIN_PROJECT_ATTACHMENT_OVERRIDE_DENIED");
+    return projectConfig(project as ProjectKey);
+  }
+  const attached=readProjectAttachment(project);
+  const r=attached.record;
+  if(plan && (plan.projectAttachmentDigest!==attached.digest ||
+    !sameProjectRemote(plan.repository,r.repository) || plan.businessDispatch!==undefined || plan.standingAuthority!==undefined))
+    throw Error("ATTACHED_BATCH_AUTHORITY_MISMATCH");
+  return {key:project,root:r.repositoryRoot,expectedRemote:r.repository,
+    executionRoot:r.executionRoot,proofRoot:attachedBatchStorage().proof};
 }
 
 export function safeProjectPath(project: ProjectKey, relativePath: string): string {

@@ -1,8 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
-import { runApprovedBatch, verifyBatchApproval } from "./batch-live.js";
-import { frozenDigest, type BatchPlan } from "./batch-coordinator.js";
+import { runApprovedBatch, verifyBatchApproval, inspectAttachedBatchProject } from "./batch-live.js";
+import { batchProjectConfig } from "./config.js";
+import { assertPlan, frozenDigest, type BatchPlan } from "./batch-coordinator.js";
 import { loadBoundBatchState } from "./batch-proof.js";
 import { configuredBusinessTransport, verifyBusinessTicket } from "./business-dispatch.js";
 import {
@@ -39,7 +40,7 @@ function createServer(): McpServer {
     { name: "prysm-gacm-governed-execution", version: "0.1.0" },
     {
       instructions:
-        "Use only for governed PRYSM and GACM work. Production is read-only. " +
+        "Use only for governed built-in projects or owner-attached signed local batches. Production is read-only. " +
         "Do not broaden project, model, tranche, or scope. One Codex run at a time."
     }
   );
@@ -180,7 +181,9 @@ function createServer(): McpServer {
     async ({ plan: raw, dispatchAssertion }) => {
       try {
         const plan = raw as BatchPlan;
-        if (!plan || typeof plan.batchId !== "string" || !ProjectSchema.safeParse(plan.project).success) throw new Error("INVALID_BATCH_ENVELOPE");
+        if (!plan || typeof plan.batchId !== "string" || typeof plan.project !== "string") throw new Error("INVALID_BATCH_ENVELOPE");
+        assertPlan(plan);
+        batchProjectConfig(plan.project,plan);
         const digest = frozenDigest(plan);
         const approval = await verifyBatchApproval(plan, digest);
         if (approval.status !== "PASS" || approval.authorityId !== plan.approval.authorityRecord) throw new Error("BATCH_HUMAN_APPROVAL_NOT_VERIFIED");
@@ -198,7 +201,7 @@ function createServer(): McpServer {
     "batch_status",
     {
       description: "Read durable autonomous batch state and terminal evidence references.",
-      inputSchema: z.object({ project: ProjectSchema, batchId: z.string().regex(/^[A-Za-z0-9._-]{3,120}$/) })
+      inputSchema: z.object({ project: z.string().regex(/^[a-z][a-z0-9-]{2,63}$/), batchId: z.string().regex(/^[A-Za-z0-9._-]{3,120}$/) })
     },
     async ({ project, batchId }) => {
       try {
@@ -208,6 +211,17 @@ function createServer(): McpServer {
     }
   );
 
+  server.registerTool(
+    "attached_project_status",
+    {
+      description: "Resolve an owner-attached project and current remote branch/SHA for a signed local batch. Read-only; never grants execution.",
+      inputSchema: z.object({project: z.string().regex(/^[a-z][a-z0-9-]{2,63}$/), branch: z.string().min(1).max(240).optional()})
+    },
+    async ({project,branch}) => {
+      try { return asText(await inspectAttachedBatchProject(project,branch)); }
+      catch(error) { return asError(error); }
+    }
+  );
   return server;
 }
 

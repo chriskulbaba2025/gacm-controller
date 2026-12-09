@@ -24,6 +24,7 @@ export type BatchPlan = {
   schema: 'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1';
   batchId: string; project: string; repository: string; startSha: string; approvedBranch: string;
   existingWorkspace?: SignedExistingWorkspace;
+  projectAttachmentDigest?: string; governanceCommit?: string; governanceDigest?: string;
   businessDispatch?: 'BUSINESS_MCP_V1';
   standingAuthority?: StandingAuthority;
   model: 'gpt-5.6-luna'; reasoningEffort: 'medium';
@@ -67,6 +68,13 @@ export function assertPlan(plan:BatchPlan):void {
     throw Error('INVALID_BATCH_ID');
   if(!plan.project||!plan.repository||!plan.approvedBranch|| !/^[a-f0-9]{40}$/.test(plan.startSha))
     throw Error('MISSING_FROZEN_REPOSITORY_IDENTITY');
+  if(plan.projectAttachmentDigest!==undefined||plan.governanceCommit!==undefined||plan.governanceDigest!==undefined){
+    if(!/^[a-f0-9]{64}$/.test(plan.projectAttachmentDigest??"")||
+      !/^[a-f0-9]{40}$/.test(plan.governanceCommit??"")||
+      !/^[a-f0-9]{64}$/.test(plan.governanceDigest??"")||
+      plan.businessDispatch!==undefined||plan.standingAuthority!==undefined)
+      throw Error('INVALID_ATTACHED_BATCH_AUTHORITY');
+  }
   if(plan.businessDispatch!==undefined&&(plan.businessDispatch!=='BUSINESS_MCP_V1'||plan.project!=='prysm'||!plan.existingWorkspace))
     throw Error('INVALID_BUSINESS_DISPATCH_SCOPE');
   if(plan.existingWorkspace!==undefined){
@@ -190,10 +198,10 @@ export class BatchCoordinator {
         if(checked.status!=='PASS'||checked.digest!==digest||checked.authorityId!==plan.approval.authorityRecord)
           return stop('APPROVAL_REVOKED_OR_DRIFT');
         await this.adapters.preflight(plan,s);
-        if(plan.standingAuthority){
+        if(plan.standingAuthority||plan.projectAttachmentDigest){
           const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
           if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
-            return stop('STANDING_AUTHORITY_REVOKED_BEFORE_ACTION');
+            return stop(plan.standingAuthority?'STANDING_AUTHORITY_REVOKED_BEFORE_ACTION':'ATTACHED_AUTHORITY_REVOKED_BEFORE_ACTION');
         }
         s.phase=attempt===1?'EXECUTING':'REPAIRING';
         const opId=createHash('sha256').update(digest+':'+tranche.id+':'+attempt).digest('hex');
@@ -218,10 +226,10 @@ export class BatchCoordinator {
            (s.lastCandidate&&s.lastCandidate.workspaceId!==receipt.candidate.workspaceId))
           return stop('WORKSPACE_OR_CANDIDATE_IDENTITY_DRIFT');
         if(receipt.status!=='EXECUTED')return stop('EXECUTOR_BLOCKED:'+(receipt.failureReason||'UNKNOWN'));
-        if(plan.standingAuthority){
+        if(plan.standingAuthority||plan.projectAttachmentDigest){
           const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
           if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
-            return stop('STANDING_AUTHORITY_REVOKED_BEFORE_VERIFICATION');
+            return stop(plan.standingAuthority?'STANDING_AUTHORITY_REVOKED_BEFORE_VERIFICATION':'ATTACHED_AUTHORITY_REVOKED_BEFORE_VERIFICATION');
         }
         await this.adapters.verifyCandidateScope(plan,tranche,receipt);
         s.phase='VERIFYING';await this.store.save(s);
@@ -239,10 +247,10 @@ export class BatchCoordinator {
                canonical(cont.acceptedTrancheIds)!==canonical(s.accepted.map(x=>x.trancheId)))
               return stop('ACCEPTED_TRANCHE_CURRENTNESS_FAILED');
           }
-          if(plan.standingAuthority){
+          if(plan.standingAuthority||plan.projectAttachmentDigest){
             const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
             if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
-              return stop('STANDING_AUTHORITY_REVOKED_BEFORE_ACCEPTANCE');
+              return stop(plan.standingAuthority?'STANDING_AUTHORITY_REVOKED_BEFORE_ACCEPTANCE':'ATTACHED_AUTHORITY_REVOKED_BEFORE_ACCEPTANCE');
           }
           s.accepted.push({trancheId:tranche.id,runId:receipt.runId,workspaceId:receipt.candidate.workspaceId,
             changeDigest:receipt.candidate.changeDigest,evidenceRefs:result.evidenceRefs});
