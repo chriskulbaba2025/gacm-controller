@@ -58,7 +58,7 @@ const RUNTIME_DIR = path.resolve(process.cwd(), "runtime");
 const STATE_PATH = path.join(RUNTIME_DIR, "telegram-controller-state.json");
 
 function isProject(value: string): value is ProjectKey {
-  return value === "prysm" || value === "gacm" || value === "sandbox";
+  return value === "prysm" || value === "gacm" || value === "sandbox" || value === "analytics";
 }
 
 function normalizeCommand(text: string): string {
@@ -131,7 +131,7 @@ function normalizeNaturalText(text: string): string {
 
 function explicitProjectFromText(text: string): ProjectKey | null {
   const normalized = normalizeNaturalText(text);
-  const matches = (["prysm", "gacm", "sandbox"] as const).filter((project) =>
+  const matches = (["prysm", "gacm", "sandbox", "analytics"] as const).filter((project) =>
     new RegExp(`\\b${project}\\b`, "i").test(normalized)
   );
   return matches.length === 1 ? matches[0] : null;
@@ -296,7 +296,7 @@ export function interpretNaturalLanguage(
     if (!project) {
       return {
         kind: "clarify",
-        reply: "Which project should I clean: PRYSM, GACM, or sandbox?"
+        reply: "Which project should I clean: PRYSM, GACM, sandbox, or Analytics?"
       };
     }
 
@@ -348,7 +348,7 @@ export function interpretNaturalLanguage(
     if (!project) {
       return {
         kind: "clarify",
-        reply: "Which project should I apply that to: PRYSM, GACM, or sandbox?"
+        reply: "Which project should I apply that to: PRYSM, GACM, sandbox, or Analytics?"
       };
     }
 
@@ -379,7 +379,7 @@ export function interpretNaturalLanguage(
   return {
     kind: "clarify",
     reply:
-      "I could not safely turn that into a governed action. Mention PRYSM, GACM, or sandbox and tell me what you want to check, change, run, stop, or verify.",
+      "I could not safely turn that into a governed action. Mention PRYSM, GACM, sandbox, or Analytics and tell me what you want to check, change, run, stop, or verify.",
     allowLlmFallback: true
   };
 }
@@ -403,6 +403,7 @@ function projectFromRunId(runId: string): ProjectKey | null {
   if (runId.startsWith("prysm-")) return "prysm";
   if (runId.startsWith("gacm-")) return "gacm";
   if (runId.startsWith("sandbox-")) return "sandbox";
+  if (runId.startsWith("analytics-")) return "analytics";
   return null;
 }
 
@@ -471,7 +472,7 @@ function interpretationFromLlm(
     if (!runProject) {
       return {
         kind: "clarify",
-        reply: "That run ID is not one of the governed PRYSM, GACM, or sandbox run IDs."
+        reply: "That run ID is not one of the governed PRYSM, GACM, sandbox, or Analytics run IDs."
       };
     }
 
@@ -517,7 +518,7 @@ function interpretationFromLlm(
     if (!intent.project) {
       return {
         kind: "clarify",
-        reply: "Which project should I apply that to: PRYSM, GACM, or sandbox?"
+        reply: "Which project should I apply that to: PRYSM, GACM, sandbox, or Analytics?"
       };
     }
 
@@ -554,9 +555,10 @@ export function helpText(): string {
     "status prysm",
     "status gacm",
     "status sandbox",
+    "status analytics",
     "details [run-id]",
     "stop [run-id]",
-    "run <gacm|sandbox> <tranche> :: <objective>",
+    "run <gacm|sandbox|analytics> <tranche> :: <objective>",
     "run prysm <branch> <full-sha> <tranche> :: <objective>",
     "continue <tranche> :: <objective> (PRYSM requires branch + full SHA)",
     "publish sandbox :: <commit message>",
@@ -611,7 +613,7 @@ export async function handleCommand(
   if (verb === "status") {
     if (rest) {
       const project = rest.toLowerCase();
-      if (!isProject(project)) return { reply: "Unknown project. Use prysm, gacm, or sandbox." };
+      if (!isProject(project)) return { reply: "Unknown project. Use prysm, gacm, sandbox, or analytics." };
       const s = await deps.getProjectStatus(project);
       const lines = [
         project.toUpperCase(),
@@ -650,10 +652,11 @@ export async function handleCommand(
       return { reply: lines.join("\n") };
     }
 
-    const [prysm, gacm, sandbox] = await Promise.all([
+    const [prysm, gacm, sandbox, analytics] = await Promise.all([
       deps.getProjectStatus("prysm"),
       deps.getProjectStatus("gacm"),
-      deps.getProjectStatus("sandbox")
+      deps.getProjectStatus("sandbox"),
+      deps.getProjectStatus("analytics")
     ]);
     const lines = [
       `PRYSM: ${prysm.branch} | ${prysm.sha.slice(0, 8)} | ${prysm.dirty ? "DIRTY" : "CLEAN"}`,
@@ -662,7 +665,8 @@ export async function handleCommand(
         `GACM APPLICATION: ${gacm.authority.application.status?.branch || "(unavailable)"} | ${gacm.authority.application.status?.sha.slice(0, 8) || "(unavailable)"} | ${gacm.authority.application.status?.dirty ? "DIRTY" : "CLEAN"}`,
         `GACM F13: ${gacm.authority.foundation13}`
       ] : []),
-      `SANDBOX: ${sandbox.branch} | ${sandbox.sha.slice(0, 8)} | ${sandbox.dirty ? "DIRTY" : "CLEAN"}`
+      `SANDBOX: ${sandbox.branch} | ${sandbox.sha.slice(0, 8)} | ${sandbox.dirty ? "DIRTY" : "CLEAN"}`,
+      `ANALYTICS: ${analytics.branch} | ${analytics.sha.slice(0, 8)} | ${analytics.dirty ? "DIRTY" : "CLEAN"}`
     ];
     if (state.lastRunId) {
       try {
@@ -712,7 +716,7 @@ export async function handleCommand(
       return { reply: `Stop requested for ${runId}. Current state: ${stopped.state}.` };
     }
 
-    const explicitRunId = /^(?:prysm|gacm|sandbox)-[A-Za-z0-9._-]+$/.test(rest);
+    const explicitRunId = /^(?:prysm|gacm|sandbox|analytics)-[A-Za-z0-9._-]+$/.test(rest);
     if (explicitRunId) {
       const stopped = await deps.cancelCodexRun(rest);
       return { reply: `Stop requested for ${rest}. Current state: ${stopped.state}.` };
@@ -723,9 +727,9 @@ export async function handleCommand(
   }
 
   if (verb === "run") {
-    const match = rest.match(/^(prysm|gacm|sandbox)\s+([\s\S]+)$/i);
+    const match = rest.match(/^(prysm|gacm|sandbox|analytics)\s+([\s\S]+)$/i);
     if (!match) {
-      return { reply: "Format: run <prysm|gacm|sandbox> <tranche> :: <objective>" };
+      return { reply: "Format: run <prysm|gacm|sandbox|analytics> <tranche> :: <objective>" };
     }
     const project = match[1].toLowerCase() as ProjectKey;
     const targeted = project === "prysm" ? parsePrysmTargetedInstruction(match[2]) : null;
@@ -749,7 +753,7 @@ export async function handleCommand(
 
   if (verb === "continue") {
     if (!state.lastProject) {
-      return { reply: "No prior project context. Use run <prysm|gacm|sandbox> <tranche> :: <objective>." };
+      return { reply: "No prior project context. Use run <prysm|gacm|sandbox|analytics> <tranche> :: <objective>." };
     }
     const targeted = state.lastProject === "prysm" ? parsePrysmTargetedInstruction(rest) : null;
     const bounded = targeted || splitBoundedInstruction(rest);
@@ -872,7 +876,7 @@ function parseControllerState(value: unknown): ControllerState {
     throw new Error("Invalid Telegram controller state offset/initialization");
   }
   if (s.lastRunId !== undefined &&
-      (typeof s.lastRunId !== "string" || !/^(prysm|gacm|sandbox)-[A-Za-z0-9._-]+$/.test(s.lastRunId))) {
+      (typeof s.lastRunId !== "string" || !/^(prysm|gacm|sandbox|analytics)-[A-Za-z0-9._-]+$/.test(s.lastRunId))) {
     throw new Error("Invalid Telegram controller last run identity");
   }
   if (s.lastProject !== undefined && !isProject(String(s.lastProject))) {

@@ -5,6 +5,7 @@ import { resolveGacmWorkRole } from "./gacm-authority.js";
 import { getGacmAuthorityStatus, getProjectStatus } from "./core.js";
 import { GACM_REPOSITORIES, projectConfig, type ProjectKey, type GacmRepositoryRole } from "./config.js";
 import { reconcileExecutionWorkspace, type WorkspaceAuthority, type WorkspaceGit } from "./workspace-bootstrap.js";
+import { assertAcceptedAnalyticsSource } from "./analytics-authority.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -30,8 +31,8 @@ async function gitAtRoot(root: string, args: string[]): Promise<string> {
 
 async function main(): Promise<void> {
   const project = requireValue("--project") as ProjectKey;
-  if (!(project === "prysm" || project === "gacm" || project === "sandbox")) {
-    throw new Error("Project must be prysm, gacm, or sandbox.");
+  if (!(project === "prysm" || project === "gacm" || project === "sandbox" || project === "analytics")) {
+    throw new Error("Project must be prysm, gacm, sandbox, or analytics.");
   }
   const trancheId = requireValue("--tranche");
   const runId = value("--run-id")?.trim() || `manual-${trancheId}-${crypto.randomBytes(4).toString("hex")}`;
@@ -59,6 +60,7 @@ async function main(): Promise<void> {
     authoritativeSha = selected.authoritativeSha;
   } else {
     const status = await getProjectStatus(project);
+    if (project === "analytics") assertAcceptedAnalyticsSource(status);
     const cfg = projectConfig(project);
     repositoryRole = `${project.toUpperCase()}_PROJECT`;
     repositoryRoot = cfg.root;

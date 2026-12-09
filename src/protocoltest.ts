@@ -9,7 +9,9 @@ const expectedTools = [
   "codex_status",
   "cancel_codex",
   "notification_status",
-  "send_notification"
+  "send_notification",
+  "run_approved_batch",
+  "batch_status"
 ].sort();
 
 async function main() {

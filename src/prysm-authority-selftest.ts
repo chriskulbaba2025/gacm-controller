@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { PROJECTS } from "./config.js";
-import { getProjectStatus, assertAcceptedPrysmRun } from "./core.js";
+import { assertNamedCleanGitIdentity, assertAcceptedPrysmRun, getProjectStatus, readGitIdentityAtRoot } from "./core.js";
 
 async function verify() {
-  const expected = "bda9578029fda428e227bae774defb2e6c9a9809";
+  const expected = "aeb5a82cee9e915cc8846739b6d16e90990f6871";
   const cfg = PROJECTS.prysm;
 
   assert.equal(cfg.authoritativeSha, expected);
-  assert.equal(cfg.authoritativeRef, "repair/prysm-evidence-accuracy-20261013");
+  assert.equal(cfg.authoritativeRef, "repair/prysm-staging-writer-20261115");
 
   const status = await getProjectStatus("prysm");
+  const identity = await readGitIdentityAtRoot(cfg.root);
+  assertNamedCleanGitIdentity(identity, "PRYSM launcher source");
+  assert.equal(identity.branch, "repair/prysm-staging-writer-20261115");
+  assert.equal(identity.sha, expected);
+  assert.equal(identity.porcelain, "");
   assert.equal(status.sha, expected);
   assert.equal(status.branch, cfg.authoritativeRef);
   assert.equal(status.dirty, false);
@@ -22,6 +27,11 @@ async function verify() {
   assert.throws(() => assertAcceptedPrysmRun(authorized, { ...status, dirty: true }), /dirty/);
   assert.throws(() => assertAcceptedPrysmRun(authorized, { ...status, branch: "" }), /exact named staging branch/);
   assert.throws(() => assertAcceptedPrysmRun(authorized, { ...status, remote: "https://github.com/other/repo.git" }), /origin/);
+
+  assert.throws(() => assertNamedCleanGitIdentity({ ...identity, branch: "" }, "PRYSM launcher source"), /detached HEAD/);
+  assert.throws(() => assertNamedCleanGitIdentity({ ...identity, sha: "not-a-sha" }, "PRYSM launcher source"), /missing or invalid HEAD SHA/);
+  assert.throws(() => assertNamedCleanGitIdentity({ ...identity, porcelain: " M unrelated.txt" }, "PRYSM launcher source"), /dirty worktree/);
+  assert.throws(() => assertNamedCleanGitIdentity({ ...identity, configuredRoot: "C:\\wrong", observedRoot: identity.observedRoot }, "PRYSM launcher source"), /configured root differs/);
 
   console.log("PRYSM AUTHORITY CHECK PASS");
 }

@@ -7,11 +7,14 @@ import { promisify } from "node:util";
 import {
   CODEX_CLI_JS,
   CODEX_MODEL,
+  CONTROLLER_ROOT,
   PROJECTS,
   WEBHOOK_URL,
   projectConfig,
+  PRYSM_BINDINGS,
   safeProjectPath,
-  type ProjectKey
+  type ProjectKey,
+  type PrysmBindingName
 } from "./config.js";
 import {
   GACM_REPOSITORIES,
@@ -29,6 +32,7 @@ import {
   type WorkspaceAuthority,
   type WorkspaceBinding
 } from "./workspace-bootstrap.js";
+import { assertAcceptedAnalyticsSource } from "./analytics-authority.js";
 import {
   CONTROLLER_REPOSITORY_REMOTE,
   assertReadableRunStatus,
@@ -241,8 +245,18 @@ export interface RunStatus {
 }
 
 export interface PrysmRunAuthorization {
+  binding?: PrysmBindingName;
   branch: string;
   sha: string;
+}
+
+export interface GitIdentitySnapshot {
+  configuredRoot: string;
+  observedRoot: string;
+  remote: string;
+  branch: string;
+  sha: string;
+  porcelain: string;
 }
 
 function normalizePath(value: string): string {
@@ -272,25 +286,53 @@ async function gitAtRoot(root: string, args: string[]): Promise<string> {
   return String(stdout).trim();
 }
 
-async function getControllerSourceIdentity(): Promise<ControllerSourceIdentity> {
-  const root = process.cwd();
-  const [topLevel, remote, branch, sha, porcelain] = await Promise.all([
-    gitAtRoot(root, ["rev-parse", "--show-toplevel"]),
-    gitAtRoot(root, ["remote", "get-url", "origin"]),
-    gitAtRoot(root, ["branch", "--show-current"]),
-    gitAtRoot(root, ["rev-parse", "HEAD"]),
-    gitAtRoot(root, ["status", "--porcelain=v1"])
-  ]);
-  if (normalizePath(topLevel) !== normalizePath(root)) {
-    throw new Error(`Controller source identity failure: top-level is ${topLevel}, expected ${root}.`);
+export async function readGitIdentityAtRoot(root: string): Promise<GitIdentitySnapshot> {
+  if (!root || !path.isAbsolute(root)) {
+    throw new Error(`Source identity failure: invalid or missing project root: ${root || "(missing)"}.`);
   }
-  if (normalizeRemote(remote) !== normalizeRemote(CONTROLLER_REPOSITORY_REMOTE)) {
-    throw new Error(`Controller source identity failure: origin is ${remote}, expected ${CONTROLLER_REPOSITORY_REMOTE}.`);
+  try {
+    const [observedRoot, remote, branch, sha, porcelain] = await Promise.all([
+      gitAtRoot(root, ["rev-parse", "--show-toplevel"]),
+      gitAtRoot(root, ["remote", "get-url", "origin"]),
+      gitAtRoot(root, ["branch", "--show-current"]),
+      gitAtRoot(root, ["rev-parse", "HEAD"]),
+      gitAtRoot(root, ["status", "--porcelain=v1"])
+    ]);
+    if (normalizePath(observedRoot) !== normalizePath(root)) {
+      throw new Error(`Source identity failure: configured root differs from observed root: configured ${root}, observed ${observedRoot}.`);
+    }
+    return { configuredRoot: root, observedRoot, remote, branch, sha, porcelain };
+  } catch (error) {
+    if (error instanceof Error && /configured root differs|invalid or missing project root/.test(error.message)) throw error;
+    throw new Error(`Source identity failure: invalid or missing project root: ${root}.`);
   }
-  if (!branch || !/^[0-9a-f]{40}$/i.test(sha) || porcelain) {
-    throw new Error("Controller source identity failure: source must have a named branch, valid HEAD SHA, and clean worktree.");
+}
+
+export function assertNamedCleanGitIdentity(identity: GitIdentitySnapshot, label = "source"): void {
+  if (normalizePath(identity.configuredRoot) !== normalizePath(identity.observedRoot)) {
+    throw new Error(`${label} identity failure: configured root differs from observed root.`);
   }
-  return { repositoryRoot: topLevel, repositoryIdentity: remote, branch, sha, clean: true };
+  if (!identity.branch) {
+    throw new Error(`${label} identity failure: detached HEAD; a named branch is required.`);
+  }
+  if (!/^[0-9a-f]{40}$/i.test(identity.sha)) {
+    throw new Error(`${label} identity failure: missing or invalid HEAD SHA.`);
+  }
+  if (identity.porcelain.trim()) {
+    throw new Error(`${label} identity failure: dirty worktree.`);
+  }
+}
+
+async function getControllerSourceIdentity(project?: ProjectKey): Promise<ControllerSourceIdentity> {
+  const configured = project === "prysm" ? projectConfig("prysm") : null;
+  const root = configured?.root || CONTROLLER_ROOT;
+  const expectedRemote = configured?.expectedRemote || CONTROLLER_REPOSITORY_REMOTE;
+  const identity = await readGitIdentityAtRoot(root);
+  assertNamedCleanGitIdentity(identity, project === "prysm" ? "PRYSM source" : "Controller source");
+  if (normalizeRemote(identity.remote) !== normalizeRemote(expectedRemote)) {
+    throw new Error(`Source identity failure: origin is ${identity.remote}, expected ${expectedRemote}.`);
+  }
+  return { repositoryRoot: identity.observedRoot, repositoryIdentity: identity.remote, branch: identity.branch, sha: identity.sha, clean: true };
 }
 
 async function getStatusAuthorityContext(project: ProjectKey): Promise<StatusAuthorityContext> {
@@ -321,14 +363,15 @@ async function getStatusAuthorityContext(project: ProjectKey): Promise<StatusAut
   }
 
   const observed = await getProjectStatus(project);
+  const cfg = projectConfig(project);
   return {
     project: {
       role: `${project.toUpperCase()}_PROJECT`,
-      repositoryRoot: observed.root,
-      expectedRemote: observed.expectedRemote,
+      repositoryRoot: cfg.root,
+      expectedRemote: cfg.expectedRemote,
       observedRemote: observed.remote,
-      authoritativeRef: observed.branch,
-      authoritativeSha: observed.sha,
+      authoritativeRef: cfg.authoritativeRef || observed.branch,
+      authoritativeSha: cfg.authoritativeSha || observed.sha,
       observedBranch: observed.branch,
       observedSha: observed.sha
     }
@@ -395,17 +438,8 @@ export async function getProjectStatus(project: ProjectKey): Promise<RepoStatus>
     return { ...status, project, authority: await getGacmAuthorityStatus() } as RepoStatus & { authority: GacmAuthoritySet };
   }
   const cfg = projectConfig(project);
-  const [topLevel, remote, branch, sha, porcelain] = await Promise.all([
-    git(project, ["rev-parse", "--show-toplevel"]),
-    git(project, ["remote", "get-url", "origin"]),
-    git(project, ["branch", "--show-current"]),
-    git(project, ["rev-parse", "HEAD"]),
-    git(project, ["status", "--porcelain=v1"])
-  ]);
-
-  if (normalizePath(topLevel) !== normalizePath(cfg.root)) {
-    throw new Error(`Repo identity failure: top-level is ${topLevel}, expected ${cfg.root}.`);
-  }
+  const identity = await readGitIdentityAtRoot(cfg.root);
+  const { observedRoot: topLevel, remote, branch, sha, porcelain } = identity;
 
   const remoteParity = normalizeRemote(remote) === normalizeRemote(cfg.expectedRemote);
   if (!remoteParity) {
@@ -422,7 +456,30 @@ export async function getProjectStatus(project: ProjectKey): Promise<RepoStatus>
     branch,
     sha,
     dirty: porcelain.length > 0,
-    porcelain
+    porcelain,
+    authoritativeRef: cfg.authoritativeRef,
+    authoritativeSha: cfg.authoritativeSha
+  };
+}
+
+async function getProjectStatusAtBinding(
+  binding: PrysmBindingName,
+  cfg: (typeof PRYSM_BINDINGS)[PrysmBindingName]
+): Promise<RepoStatus> {
+  const identity = await readGitIdentityAtRoot(cfg.root);
+  return {
+    project: "prysm",
+    root: cfg.root,
+    topLevel: identity.observedRoot,
+    remote: identity.remote,
+    expectedRemote: cfg.expectedRemote,
+    remoteParity: normalizeRemote(identity.remote) === normalizeRemote(cfg.expectedRemote),
+    branch: identity.branch,
+    sha: identity.sha,
+    dirty: identity.porcelain.length > 0,
+    porcelain: identity.porcelain,
+    authoritativeRef: cfg.authoritativeRef,
+    authoritativeSha: cfg.authoritativeSha
   };
 }
 
@@ -537,12 +594,14 @@ function runPathFromId(runId: string): { project: ProjectKey; proofDir: string }
       ? "gacm"
       : runId.startsWith("sandbox-")
         ? "sandbox"
-        : (() => { throw new Error("Invalid run ID."); })();
+        : runId.startsWith("analytics-")
+          ? "analytics"
+          : (() => { throw new Error("Invalid run ID."); })();
   return { project, proofDir: path.join(PROJECTS[project].proofRoot, runId) };
 }
 
 async function writeRunStatus(status: RunStatus): Promise<void> {
-  const controllerSource = await getControllerSourceIdentity();
+  const controllerSource = await getControllerSourceIdentity(status.project);
   const authority = await getStatusAuthorityContext(status.project);
   await persistRunStatus(path.join(status.proofDir, "status.json"), status, {
     controllerSource,
@@ -667,23 +726,27 @@ Rules for the final five headings:
 }
 
 export function assertAcceptedPrysmRun(authorization: PrysmRunAuthorization | undefined, status: RepoStatus): void {
-  const cfg = projectConfig("prysm");
+  const bindingName = authorization?.binding || "prysm";
+  const cfg = PRYSM_BINDINGS[bindingName];
   if (!authorization ||
       authorization.branch !== cfg.authoritativeRef ||
       authorization.sha !== cfg.authoritativeSha) {
-    throw new Error("PRYSM run branch/SHA must equal the existing staging accepted authority; no unapproved source pin.");
+    throw new Error(`PRYSM binding ${bindingName} must equal the accepted authority: branch ${cfg.authoritativeRef} and SHA ${cfg.authoritativeSha}.`);
+  }
+  if (normalizePath(status.root) !== normalizePath(cfg.root)) {
+    throw new Error(`PRYSM binding ${bindingName} requires workspace root ${cfg.root}; observed ${status.root}.`);
   }
   if (status.branch !== cfg.authoritativeRef) {
-    throw new Error("PRYSM runs require the exact named staging branch, not detached or alternate source.");
+    throw new Error(`PRYSM binding ${bindingName} requires the exact named staging branch ${cfg.authoritativeRef}; detached HEAD or another branch is not allowed.`);
   }
   if (normalizeRemote(status.remote) !== normalizeRemote(cfg.expectedRemote)) {
-    throw new Error("PRYSM origin does not match the authorized repository.");
+    throw new Error(`PRYSM binding ${bindingName} origin must match remote ${cfg.expectedRemote}; observed ${status.remote}.`);
   }
   if (status.dirty) {
-    throw new Error("PRYSM staging checkout is dirty; no governed run can launch.");
+    throw new Error(`PRYSM binding ${bindingName} requires a clean tree; dirty worktree with uncommitted changes is not allowed.`);
   }
   if (status.sha !== cfg.authoritativeSha) {
-    throw new Error("PRYSM staging SHA does not match the accepted authority.");
+    throw new Error(`PRYSM binding ${bindingName} requires SHA ${cfg.authoritativeSha}; observed ${status.sha}.`);
   }
 }
 
@@ -695,7 +758,7 @@ export async function startCodexRun(
   prysmAuthorization?: PrysmRunAuthorization,
   testOverrides?: StartCodexRunTestOverrides
 ): Promise<RunStatus> {
-  const controllerSource = await getControllerSourceIdentity();
+  const controllerSource = await getControllerSourceIdentity(project);
   if (activeRunId) {
     const current = await getCodexStatus(activeRunId);
     if (current.state === "RUNNING") {
@@ -719,14 +782,21 @@ export async function startCodexRun(
       throw new Error("PRYSM runs require an explicit branch and full 40-character commit SHA.");
     }
   }
+  const prysmBinding = project === "prysm" ? (prysmAuthorization?.binding || "prysm") : undefined;
+  const prysmConfig = prysmBinding ? PRYSM_BINDINGS[prysmBinding] : undefined;
   const sourcePre = project === "gacm"
     ? (authority![resolvedRole!.role === "GACM_GOVERNANCE" ? "governance" : "application"].status as RepoStatus)
-    : await getProjectStatus(project);
+    : prysmConfig
+      ? await getProjectStatusAtBinding(prysmBinding!, prysmConfig)
+      : await getProjectStatus(project);
   const cfg = projectConfig(project);
   if (project === "prysm") {
     assertAcceptedPrysmRun(prysmAuthorization, sourcePre);
     // An unavailable CLI must fail before workspace or proof side effects.
     await stat(CODEX_CLI_JS);
+  }
+  if (project === "analytics") {
+    assertAcceptedAnalyticsSource(sourcePre);
   }
   const runId = `${project}-${compactTimestamp()}-${safeLabel(tranche)}-${crypto.randomBytes(3).toString("hex")}`;
   const proofDir = path.join(cfg.proofRoot, runId);
@@ -742,6 +812,7 @@ export async function startCodexRun(
     authoritativeSha: resolvedRole?.repository.authoritativeSha || prysmAuthorization?.sha || sourcePre.sha,
     executionRoot: cfg.executionRoot,
     existingWorkspaceOnly: project === "prysm",
+    offlineReadOnly: prysmConfig?.offlineReadOnly === true,
     isolatedClone: false
   };
   if (!workspaceAuthority.authoritativeRef) {
@@ -807,7 +878,7 @@ export async function startCodexRun(
     ...(project === "prysm" ? ["--json"] : []),
     "-C", workspace.binding.workspacePath,
     "-m", CODEX_MODEL,
-    "--sandbox", "workspace-write",
+    "--sandbox", prysmConfig?.offlineReadOnly ? "read-only" : "workspace-write",
     "-c", 'windows.sandbox="unelevated"',
     "-c", 'approval_policy="never"',
     "-c", 'mcp_servers.prysm_gacm.enabled=false',
@@ -828,7 +899,7 @@ export async function startCodexRun(
   // The hypothetical active-process context validates the proposed record.
   const { validateRunStatus } = await import("./status-contract.js");
   validateRunStatus(status, {
-    controllerSource: await getControllerSourceIdentity(),
+    controllerSource: await getControllerSourceIdentity(project),
     runId: status.runId,
     project: status.project,
     proofDir: status.proofDir,
@@ -1088,7 +1159,7 @@ export async function startCodexRun(
 
 export async function getCodexStatus(runId: string): Promise<RunStatus> {
   const { project, proofDir } = runPathFromId(runId);
-  const controllerSource = await getControllerSourceIdentity();
+  const controllerSource = await getControllerSourceIdentity(project);
   const authority = await getStatusAuthorityContext(project);
   const status = await readPersistedRunStatus(path.join(proofDir, "status.json"), {
     controllerSource,
@@ -1141,7 +1212,8 @@ export async function validateCodexResume(runId: string): Promise<RunStatus> {
       authoritativeSha: saved.authoritativeSha,
       executionRoot: cfg.executionRoot,
       isolatedClone: saved.isolatedClone === true,
-      existingWorkspaceOnly: saved.existingWorkspaceOnly === true
+      existingWorkspaceOnly: saved.existingWorkspaceOnly === true,
+      offlineReadOnly: saved.offlineReadOnly === true
     };
   }
   await validatePersistedWorkspaceBinding(status.workspaceBinding, currentAuthority, gitAtRoot);

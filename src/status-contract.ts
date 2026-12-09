@@ -4,6 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { PRYSM_BINDINGS, projectConfig } from "./config.js";
 
 export const CONTROLLER_REPOSITORY_REMOTE = "https://github.com/chriskulbaba2025/gacm-controller.git";
 
@@ -15,7 +16,7 @@ export interface ControllerSourceIdentity {
   clean: true;
 }
 
-export type ContractProject = "prysm" | "gacm" | "sandbox";
+export type ContractProject = "prysm" | "gacm" | "sandbox" | "analytics";
 export type ContractRunState = "RUNNING" | "COMPLETE" | "BLOCKED" | "FAILED" | "CANCELLED";
 export type TerminalEvidence = "NONE" | "PROOF_PRESENT";
 export type ProductAcceptance = "HOLD";
@@ -89,7 +90,8 @@ const WorkspaceAuthoritySchema = z.object({
   authoritativeSha: ShaSchema,
   executionRoot: z.string().min(1),
   existingWorkspaceOnly: z.boolean().optional(),
-  isolatedClone: z.boolean().optional()
+  isolatedClone: z.boolean().optional(),
+  offlineReadOnly: z.boolean().optional()
 }).strict();
 
 const WorkspaceBindingSchema = z.object({
@@ -108,7 +110,7 @@ const WorkspaceBindingSchema = z.object({
 }).strict();
 
 const RepoStatusSchema = z.object({
-  project: z.enum(["prysm", "gacm", "sandbox"]),
+  project: z.enum(["prysm", "gacm", "sandbox", "analytics"]),
   root: z.string().min(1),
   topLevel: z.string().min(1),
   remote: z.string().min(1),
@@ -142,8 +144,8 @@ const AuthoritySetSchema = z.object({
 const RunStatusSchema = z.object({
   version: z.literal(1),
   controllerSource: SourceIdentitySchema,
-  runId: z.string().regex(/^(prysm|gacm|sandbox)-[A-Za-z0-9._-]+$/),
-  project: z.enum(["prysm", "gacm", "sandbox"]),
+  runId: z.string().regex(/^(prysm|gacm|sandbox|analytics)-[A-Za-z0-9._-]+$/),
+  project: z.enum(["prysm", "gacm", "sandbox", "analytics"]),
   tranche: z.string().min(1).max(120),
   objective: z.string().min(1).max(12_000),
   model: z.string().min(1),
@@ -208,8 +210,11 @@ function identityOf(status: PersistedRunStatus): unknown {
 }
 
 function validateStateSemantics(status: PersistedRunStatus): void {
-  if (status.controllerSource.repositoryIdentity !== CONTROLLER_REPOSITORY_REMOTE) {
-    throw new Error("Persisted controller source identity does not match the authorized controller repository.");
+  const expectedSourceRemote = status.project === "prysm"
+    ? projectConfig("prysm").expectedRemote
+    : CONTROLLER_REPOSITORY_REMOTE;
+  if (status.controllerSource.repositoryIdentity !== expectedSourceRemote) {
+    throw new Error("Persisted launcher source identity does not match the authorized source repository.");
   }
   if (status.project === "gacm" && (!status.repositoryRole || !status.authority)) {
     throw new Error("GACM status is missing its repository role or authority identity.");
@@ -221,6 +226,16 @@ function validateStateSemantics(status: PersistedRunStatus): void {
   if (status.project !== "gacm" && status.workspaceAuthority.repositoryRole !== expectedProjectRole) {
     throw new Error("Project status workspace role does not match its project identity.");
   }
+  if (status.project === "prysm" && status.workspaceAuthority.offlineReadOnly) {
+    const candidate = PRYSM_BINDINGS.prysm_candidate_offline_test;
+    if (status.preRunDirty || status.preRunSha !== candidate.authoritativeSha ||
+        normalizePath(status.workspaceAuthority.repositoryRoot) !== normalizePath(candidate.root) ||
+        normalizeRemote(status.workspaceAuthority.expectedRemote) !== normalizeRemote(candidate.expectedRemote) ||
+        status.workspaceAuthority.authoritativeRef !== candidate.authoritativeRef ||
+        status.workspaceAuthority.authoritativeSha !== candidate.authoritativeSha) {
+      throw new Error("PRYSM candidate offline-test status does not match the fixed candidate identity.");
+    }
+  }
   if (status.project === "gacm") {
     const role = status.repositoryRole!;
     const selected = role === "GACM_GOVERNANCE" ? status.authority!.governance : status.authority!.application;
@@ -231,6 +246,16 @@ function validateStateSemantics(status: PersistedRunStatus): void {
         normalizeRemote(selected.expectedRemote) !== normalizeRemote(status.workspaceAuthority.expectedRemote) ||
         normalizePath(selected.root) !== normalizePath(status.workspaceAuthority.repositoryRoot)) {
       throw new Error("GACM authority and workspace identities do not match.");
+    }
+  }
+  if (status.project === "analytics") {
+    const authority = projectConfig("analytics");
+    if (status.preRunDirty || status.preRunSha !== authority.authoritativeSha ||
+        normalizePath(status.workspaceAuthority.repositoryRoot) !== normalizePath(authority.root) ||
+        normalizeRemote(status.workspaceAuthority.expectedRemote) !== normalizeRemote(authority.expectedRemote) ||
+        status.workspaceAuthority.authoritativeRef !== authority.authoritativeRef ||
+        status.workspaceAuthority.authoritativeSha !== authority.authoritativeSha) {
+      throw new Error("Analytics status does not match the exact clean pinned authority.");
     }
   }
   if (status.workspaceAuthority.runId !== status.runId || status.workspaceBinding.runId !== status.runId) {
@@ -269,6 +294,18 @@ function validateTrustedAuthority(status: PersistedRunStatus, authority: StatusA
     const trusted = authority.project;
     if (!trusted) throw new Error("Status is missing independently observed project authority.");
     const workspace = status.workspaceAuthority;
+    if (status.project === "prysm" && workspace.offlineReadOnly) {
+      const candidate = PRYSM_BINDINGS.prysm_candidate_offline_test;
+      if (workspace.repositoryRole !== trusted.role ||
+          normalizePath(workspace.repositoryRoot) !== normalizePath(candidate.root) ||
+          normalizeRemote(workspace.repositoryIdentity) !== normalizeRemote(candidate.expectedRemote) ||
+          normalizeRemote(workspace.expectedRemote) !== normalizeRemote(candidate.expectedRemote) ||
+          workspace.authoritativeRef !== candidate.authoritativeRef ||
+          workspace.authoritativeSha !== candidate.authoritativeSha) {
+        throw new Error("PRYSM candidate offline-test authority does not match the fixed candidate identity.");
+      }
+      return;
+    }
     if (workspace.repositoryRole !== trusted.role ||
         normalizePath(workspace.repositoryRoot) !== normalizePath(trusted.repositoryRoot) ||
         normalizeRemote(workspace.repositoryIdentity) !== normalizeRemote(trusted.expectedRemote) ||

@@ -20,6 +20,11 @@ The server fail-closes if the Git top-level or `origin` remote does not match th
 7. `notification_status`
 8. `send_notification`
 
+The additive autonomous sequential coordinator is defined by
+[`docs/GACM_AUTONOMOUS_SEQUENTIAL_EXECUTION_V1.md`](docs/GACM_AUTONOMOUS_SEQUENTIAL_EXECUTION_V1.md)
+and is locally qualified by `npm run autonomous:selftest`. Its simulated qualification
+does not claim installed-runtime activation or release readiness.
+
 There is no general shell tool, arbitrary filesystem tool, Git push tool, deploy tool, branch-switch tool, or production mutation tool.
 
 For manual governed workspace resolution, use the canonical bootstrap before opening

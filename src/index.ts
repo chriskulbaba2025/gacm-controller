@@ -1,6 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
+import { runApprovedBatch, verifyBatchApproval } from "./batch-live.js";
+import { frozenDigest, type BatchPlan } from "./batch-coordinator.js";
+import { loadBoundBatchState } from "./batch-proof.js";
+import { configuredBusinessTransport, verifyBusinessTicket } from "./business-dispatch.js";
 import {
   cancelCodexRun,
   configuredModel,
@@ -13,7 +17,9 @@ import {
   webhookState
 } from "./core.js";
 
-const ProjectSchema = z.enum(["prysm", "gacm", "sandbox"]);
+const ProjectSchema = z.enum(["prysm", "gacm", "sandbox", "analytics"]);
+const activeBatches = new Map<string, string>();
+const batchErrors = new Map<string, string>();
 
 function asText(value: unknown) {
   return {
@@ -90,7 +96,7 @@ function createServer(): McpServer {
     "run_codex",
     {
       description:
-        "Start one governed Codex repair/update run in PRYSM or GACM. " +
+        "Start one governed Codex repair/update run in PRYSM, GACM, or Analytics. " +
         "Uses the fixed configured model, workspace-write sandbox, no shell network, no commit/push/deploy, and a dedicated proof folder.",
       inputSchema: z.object({
         project: ProjectSchema,
@@ -98,15 +104,16 @@ function createServer(): McpServer {
         objective: z.string().min(1).max(12_000),
         gacmRole: z.enum(["GACM_GOVERNANCE", "GACM_APPLICATION"]).optional(),
         prysmBranch: z.string().min(1).max(240).optional(),
-        prysmSha: z.string().regex(/^[0-9a-f]{40}$/i).optional()
+        prysmSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+        prysmBinding: z.enum(["prysm", "prysm_candidate_offline_test"]).optional()
       })
     },
-    async ({ project, tranche, objective, gacmRole, prysmBranch, prysmSha }) => {
+    async ({ project, tranche, objective, gacmRole, prysmBranch, prysmSha, prysmBinding }) => {
       try {
         if ((prysmBranch && !prysmSha) || (!prysmBranch && prysmSha)) {
           throw new Error("PRYSM branch and full SHA must be supplied together.");
         }
-        return asText(await startCodexRun(project, objective, tranche, gacmRole, project === "prysm" ? { branch: prysmBranch!, sha: prysmSha! } : undefined));
+        return asText(await startCodexRun(project, objective, tranche, gacmRole, project === "prysm" ? { binding: prysmBinding, branch: prysmBranch!, sha: prysmSha! } : undefined));
       }
       catch (error) { return asError(error); }
     }
@@ -161,6 +168,43 @@ function createServer(): McpServer {
     async ({ context, event, message }) => {
       try { return asText(await sendManualNotification(context, event, message)); }
       catch (error) { return asError(error); }
+    }
+  );
+
+  server.registerTool(
+    "run_approved_batch",
+    {
+      description: "Launch one signed, frozen, zero-substitution autonomous batch. Poll batch_status for terminal acceptance.",
+      inputSchema: z.object({ plan: z.unknown(), dispatchAssertion: z.unknown().optional() })
+    },
+    async ({ plan: raw, dispatchAssertion }) => {
+      try {
+        const plan = raw as BatchPlan;
+        if (!plan || typeof plan.batchId !== "string" || !ProjectSchema.safeParse(plan.project).success) throw new Error("INVALID_BATCH_ENVELOPE");
+        const digest = frozenDigest(plan);
+        const approval = await verifyBatchApproval(plan, digest);
+        if (approval.status !== "PASS" || approval.authorityId !== plan.approval.authorityRecord) throw new Error("BATCH_HUMAN_APPROVAL_NOT_VERIFIED");
+        if(plan.businessDispatch!==undefined||dispatchAssertion!==undefined)verifyBusinessTicket(plan,dispatchAssertion,await configuredBusinessTransport());
+        if (activeBatches.has(plan.batchId)) throw new Error("BATCH_ALREADY_RUNNING");
+        const statusKey = plan.project + ":" + plan.batchId;
+        activeBatches.set(plan.batchId, plan.project); batchErrors.delete(statusKey);
+        void runApprovedBatch(plan,dispatchAssertion).catch((error) => batchErrors.set(statusKey, String(error))).finally(() => activeBatches.delete(plan.batchId));
+        return asText({ batchId: plan.batchId, state: "START_REQUESTED", approval: "VERIFIED", note: "Poll batch_status; request acknowledgement is not acceptance." });
+      } catch (error) { return asError(error); }
+    }
+  );
+
+  server.registerTool(
+    "batch_status",
+    {
+      description: "Read durable autonomous batch state and terminal evidence references.",
+      inputSchema: z.object({ project: ProjectSchema, batchId: z.string().regex(/^[A-Za-z0-9._-]{3,120}$/) })
+    },
+    async ({ project, batchId }) => {
+      try {
+        const stored = await loadBoundBatchState(project,batchId);
+        return asText({ batchId, active: activeBatches.get(batchId) === project, state: stored ?? "NOT_FOUND", error: batchErrors.get(project + ":" + batchId) ?? null });
+      } catch (error) { return asError(error); }
     }
   );
 

@@ -10,8 +10,9 @@ async function main() {
   const prysm = await getProjectStatus("prysm");
   const gacm = await getProjectStatus("gacm");
   const sandbox = await getProjectStatus("sandbox");
+  const analytics = await getProjectStatus("analytics");
 
-  if (!prysm.remoteParity || !gacm.remoteParity || !sandbox.remoteParity) {
+  if (!prysm.remoteParity || !gacm.remoteParity || !sandbox.remoteParity || !analytics.remoteParity) {
     throw new Error("Remote identity parity failed.");
   }
 
@@ -26,6 +27,7 @@ async function main() {
   const prysmDiff = await getGitDiff("prysm");
   const gacmDiff = await getGitDiff("gacm");
   const sandboxDiff = await getGitDiff("sandbox");
+  const analyticsDiff = await getGitDiff("analytics");
 
   console.log(JSON.stringify({
     pass: true,
@@ -48,6 +50,12 @@ async function main() {
       sha: sandbox.sha,
       dirty: sandbox.dirty,
       diffChars: sandboxDiff.length
+    },
+    analytics: {
+      branch: analytics.branch,
+      sha: analytics.sha,
+      dirty: analytics.dirty,
+      diffChars: analyticsDiff.length
     },
     pathEscapeRejected: escapeRejected
   }, null, 2));

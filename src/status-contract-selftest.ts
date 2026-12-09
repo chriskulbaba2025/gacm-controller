@@ -11,11 +11,12 @@ import {
   type ControllerSourceIdentity,
   type StatusContractContext
 } from "./status-contract.js";
+import { projectConfig } from "./config.js";
 
 const sha = "1234567890abcdef1234567890abcdef12345678";
 const source: ControllerSourceIdentity = {
-  repositoryRoot: "C:\\controller",
-  repositoryIdentity: CONTROLLER_REPOSITORY_REMOTE,
+  repositoryRoot: projectConfig("prysm").root,
+  repositoryIdentity: projectConfig("prysm").expectedRemote,
   branch: "c1/status-integrity-20261014",
   sha,
   clean: true
@@ -320,7 +321,11 @@ async function main() {
       foundation13: "ACCEPTED" as const
     };
     const gacmContext = {
-      controllerSource: source,
+      controllerSource: {
+        ...source,
+        repositoryRoot: "C:\\Users\\kulba\\Desktop\\prysm-gacm-mcp",
+        repositoryIdentity: CONTROLLER_REPOSITORY_REMOTE
+      },
       runId: "gacm-c1-authority-test",
       project: "gacm" as const,
       proofDir: path.join(root, "gacm-authority"),
@@ -367,7 +372,11 @@ async function main() {
       const { executionRoot: _executionRoot, ...bindingIdentity } = workspace;
       return {
         version: 1 as const,
-        controllerSource: source,
+        controllerSource: {
+          ...source,
+          repositoryRoot: "C:\\Users\\kulba\\Desktop\\prysm-gacm-mcp",
+          repositoryIdentity: CONTROLLER_REPOSITORY_REMOTE
+        },
         runId: run,
         project: "gacm" as const,
         tranche: "C1",

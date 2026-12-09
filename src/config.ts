@@ -1,7 +1,7 @@
 import "dotenv/config";
 import path from "node:path";
 
-export type ProjectKey = "prysm" | "gacm" | "sandbox";
+export type ProjectKey = "prysm" | "gacm" | "sandbox" | "analytics";
 export type GacmRepositoryRole = "GACM_GOVERNANCE" | "GACM_APPLICATION";
 
 export interface ProjectConfig {
@@ -13,6 +13,17 @@ export interface ProjectConfig {
   authoritativeRef?: string;
   authoritativeSha?: string;
   allowDetachedHead?: boolean;
+}
+
+export type PrysmBindingName = "prysm" | "prysm_candidate_offline_test";
+
+export interface PrysmBindingConfig {
+  name: PrysmBindingName;
+  root: string;
+  expectedRemote: string;
+  authoritativeRef: string;
+  authoritativeSha: string;
+  offlineReadOnly: boolean;
 }
 
 export interface GacmRepositoryConfig {
@@ -50,8 +61,8 @@ export const PROJECTS: Record<ProjectKey, ProjectConfig> = {
     key: "prysm",
     root: "C:\\g\\p001",
     expectedRemote: "https://github.com/chriskulbaba2025/prysm-staging-isolated.git",
-    authoritativeRef: "repair/prysm-evidence-accuracy-20261013",
-    authoritativeSha: "bda9578029fda428e227bae774defb2e6c9a9809",
+    authoritativeRef: "repair/prysm-staging-writer-20261115",
+    authoritativeSha: "aeb5a82cee9e915cc8846739b6d16e90990f6871",
     allowDetachedHead: true,
     proofRoot: "C:\\Users\\kulba\\Downloads\\PRYSM-MCP-RUNS",
     executionRoot: "C:\\g\\p"
@@ -69,10 +80,39 @@ export const PROJECTS: Record<ProjectKey, ProjectConfig> = {
     expectedRemote: "https://github.com/chriskulbaba2025/telegram-control-sandbox.git",
     proofRoot: "C:\\Users\\kulba\\Downloads\\TELEGRAM-CONTROL-SANDBOX-RUNS",
     executionRoot: "C:\\Users\\kulba\\Downloads\\TELEGRAM-CONTROL-SANDBOX-EXECUTION-WORKSPACES"
+  },
+  analytics: {
+    key: "analytics",
+    root: "C:\\Users\\kulba\\Desktop\\omnipressence-web-analytics",
+    expectedRemote: "https://github.com/chriskulbaba2025/omnipressence-web-analytics.git",
+    authoritativeRef: "acceptance/oa-mvp-006",
+    authoritativeSha: "edf10d33e08cc5f1926c5f4cc4a92a5570753419",
+    proofRoot: "C:\\Users\\kulba\\Downloads\\ANALYTICS-GACM-ONBOARD-001\\controller-runs",
+    executionRoot: "C:\\Users\\kulba\\Downloads\\ANALYTICS-GACM-ONBOARD-001\\controller-workspaces"
+  }
+};
+
+export const PRYSM_BINDINGS: Record<PrysmBindingName, PrysmBindingConfig> = {
+  prysm: {
+    name: "prysm",
+    root: PROJECTS.prysm.root,
+    expectedRemote: PROJECTS.prysm.expectedRemote,
+    authoritativeRef: PROJECTS.prysm.authoritativeRef!,
+    authoritativeSha: PROJECTS.prysm.authoritativeSha!,
+    offlineReadOnly: false
+  },
+  prysm_candidate_offline_test: {
+    name: "prysm_candidate_offline_test",
+    root: "C:\\Users\\kulba\\Downloads\\PRYSM-STAGING-WRITER-REPAIR",
+    expectedRemote: "https://github.com/chriskulbaba2025/prysm-staging-isolated.git",
+    authoritativeRef: "repair/prysm-staging-writer-20261115",
+    authoritativeSha: "24a1a82fb9a8a4ab48e819079b7eec8dc07f9c5a",
+    offlineReadOnly: true
   }
 };
 
 export const CODEX_MODEL = process.env.PRYSM_GACM_CODEX_MODEL || "gpt-5.6-luna";
+export const CONTROLLER_ROOT = "C:\\Users\\kulba\\Desktop\\prysm-gacm-mcp";
 export const CODEX_CLI_JS =
   process.env.PRYSM_GACM_CODEX_CLI_JS ||
   "C:\\Users\\kulba\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";

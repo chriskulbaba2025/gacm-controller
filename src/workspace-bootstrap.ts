@@ -1,4 +1,5 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 
 export interface WorkspaceAuthority {
@@ -13,6 +14,7 @@ export interface WorkspaceAuthority {
   executionRoot: string;
   isolatedClone?: boolean;
   existingWorkspaceOnly?: boolean;
+  offlineReadOnly?: boolean;
 }
 
 export interface WorkspaceBinding {
@@ -46,9 +48,17 @@ export type WorkspaceGit = (cwd: string, args: string[]) => Promise<string>;
 
 const BINDING_SUFFIX = ".prysm-gacm-workspace.json";
 
-function normalizePath(value: string): string {
-  return path.resolve(value).replaceAll("/", "\\").replace(/[\\]+$/g, "").toLowerCase();
+export function canonicalWorkspacePath(value: string): string {
+  const resolved = path.resolve(value);
+  let physical: string;
+  try { physical = realpathSync.native(resolved); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    physical = resolved;
+  }
+  return physical.replaceAll("/", "\\").replace(/[\\]+$/g, "").toLowerCase();
 }
+const normalizePath = canonicalWorkspacePath;
 
 function normalizeRemote(value: string): string {
   return value.trim().replace(/\.git$/i, "").replace(/\/$/, "").toLowerCase();
@@ -127,9 +137,11 @@ async function validateExactWorkspace(
       throw new Error("Execution workspace Git common directory does not match the authorized repository.");
     }
   }
-  const currentRemoteHead = await git(workspacePath, ["ls-remote", "origin", `refs/heads/${authority.authoritativeRef}`]);
-  if ((currentRemoteHead.split(/\s+/)[0] || "") !== authority.authoritativeSha) {
-    throw new Error("Execution workspace remote authority changed; resume is blocked.");
+  if (!authority.offlineReadOnly) {
+    const currentRemoteHead = await git(workspacePath, ["ls-remote", "origin", `refs/heads/${authority.authoritativeRef}`]);
+    if ((currentRemoteHead.split(/\s+/)[0] || "") !== authority.authoritativeSha) {
+      throw new Error("Execution workspace remote authority changed; resume is blocked.");
+    }
   }
   if (sha !== authority.authoritativeSha) {
     throw new Error(`Execution workspace HEAD ${sha} is not authorized SHA ${authority.authoritativeSha}.`);
@@ -164,12 +176,14 @@ export async function reconcileExecutionWorkspace(
     throw new Error("Authorized repository canonical identity failed before workspace bootstrap.");
   }
 
-  const remoteHead = await git(authority.repositoryRoot, [
-    "ls-remote", "origin", `refs/heads/${authority.authoritativeRef}`
-  ]);
-  const remoteSha = remoteHead.split(/\s+/)[0] || "";
-  if (remoteSha !== authority.authoritativeSha) {
-    throw new Error(`Authorized remote ref ${authority.authoritativeRef} does not resolve to the authorized SHA.`);
+  if (!authority.offlineReadOnly) {
+    const remoteHead = await git(authority.repositoryRoot, [
+      "ls-remote", "origin", `refs/heads/${authority.authoritativeRef}`
+    ]);
+    const remoteSha = remoteHead.split(/\s+/)[0] || "";
+    if (remoteSha !== authority.authoritativeSha) {
+      throw new Error(`Authorized remote ref ${authority.authoritativeRef} does not resolve to the authorized SHA.`);
+    }
   }
   try {
     await git(authority.repositoryRoot, ["cat-file", "-e", `${authority.authoritativeSha}^{commit}`]);
