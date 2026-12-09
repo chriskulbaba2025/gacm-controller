@@ -1,5 +1,6 @@
 import "dotenv/config";
 import path from "node:path";
+import {trustedProofRoot} from "./trusted-storage.js";
 
 export type ProjectKey = "prysm" | "gacm" | "sandbox" | "analytics";
 export type GacmRepositoryRole = "GACM_GOVERNANCE" | "GACM_APPLICATION";
@@ -71,7 +72,7 @@ export const PROJECTS: Record<ProjectKey, ProjectConfig> = {
     key: "gacm",
     root: "C:\\Users\\kulba\\Desktop\\gacm-trial",
     expectedRemote: "https://github.com/chriskulbaba2025/gacm-trial.git",
-    proofRoot: "C:\\Users\\kulba\\Downloads\\GACM-MCP-RUNS",
+    proofRoot: trustedProofRoot() ?? "C:\\Users\\kulba\\Downloads\\GACM-MCP-RUNS",
     executionRoot: "C:\\Users\\kulba\\Downloads\\GACM-MCP-EXECUTION-WORKSPACES"
   },
   sandbox: {

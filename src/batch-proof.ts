@@ -1,5 +1,6 @@
 /** Common trusted proof-root selection and project-bound read-only batch status. */
 import path from 'node:path';
+import {trustedProofRoot} from './trusted-storage.js';
 import {readFile} from 'node:fs/promises';
 import {PROJECTS,projectConfig,type ProjectKey} from './config.js';
 import {frozenDigest,JsonBatchStateStore,type BatchPlan,type BatchState} from './batch-coordinator.js';
@@ -7,7 +8,7 @@ import {frozenDigest,JsonBatchStateStore,type BatchPlan,type BatchState} from '.
 export function batchProofLocation(project:ProjectKey,batchId:string){
  if(!Object.hasOwn(PROJECTS,project)||!/^[A-Za-z0-9._-]{3,120}$/.test(batchId))
   throw Error('INVALID_BATCH_STATUS_IDENTITY');
- const root=process.env.GACM_AUTONOMOUS_PROOF_ROOT||projectConfig(project).proofRoot;
+ const root=process.env.GACM_AUTONOMOUS_PROOF_ROOT||trustedProofRoot()||projectConfig(project).proofRoot;
  const proofDirectory=path.join(root,'BATCH-'+batchId);
  return {root,proofDirectory,stateDirectory:path.join(proofDirectory,'state')};
 }

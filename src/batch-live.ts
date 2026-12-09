@@ -15,6 +15,7 @@ import {batchProofLocation} from './batch-proof.js';
 import {configuredBusinessTransport,consumeBusinessTicket} from './business-dispatch.js';
 import {frozenDigest,assertPlan} from './batch-coordinator.js';
 import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
+import {assertTrustedStandingStorage} from './trusted-storage.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
@@ -357,6 +358,7 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
  if(!Object.hasOwn(PROJECTS,plan.project))throw Error('UNKNOWN_PROJECT');
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
  const {root,proofDirectory:proof,stateDirectory}=batchProofLocation(plan.project as ProjectKey,plan.batchId);
+ if(plan.standingAuthority)await assertTrustedStandingStorage(root,projectConfig('gacm').proofRoot);
  const release=await acquireExecutionLock(projectConfig('gacm').proofRoot,'batch-'+plan.batchId);
  try{
   if(plan.businessDispatch!==undefined||dispatchAssertion!==undefined){

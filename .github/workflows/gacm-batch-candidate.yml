@@ -24,7 +24,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run batch:selftest
-      - run: npx tsx --test src/standing-approval-selftest.ts
+      - run: npx tsx --test src/standing-approval-selftest.ts src/trusted-storage-selftest.ts
       - run: npm run batch:live:selftest
       - run: npm run batch:status -- sandbox missing-batch
       - run: npm run result:selftest
