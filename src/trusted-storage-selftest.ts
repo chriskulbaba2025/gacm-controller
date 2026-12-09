@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import {mkdtemp,mkdir,writeFile,rm,symlink} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,symlink,realpath} from 'node:fs/promises';
 import {trustedProofRoot,assertTrustedStandingStorage} from './trusted-storage.js';
 test('standing proof and authorization files must use one trusted physical root',async()=>{
- const root=await mkdtemp(path.join(os.tmpdir(),'trusted-standing-fixture-'));
+ const root=await realpath(await mkdtemp(path.join(os.tmpdir(),'trusted-standing-fixture-')));
  try{
   for(const d of ['proof','approvals','contracts','recipes','keys','authority'])await mkdir(path.join(root,d));
   for(const f of ['keys/owner-public.pem','keys/transport-public.pem','authority/CANONICAL-AUTHORITY.md'])await writeFile(path.join(root,f),'fixture');
