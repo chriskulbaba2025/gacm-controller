@@ -7,6 +7,7 @@ import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type B
   type ExecutionMode,
   type Candidate,type FrozenTranche,type ExecutionReceipt,type VerificationReceipt} from './batch-coordinator.js';
 import {acquireExecutionLock} from './execution-lock.js';
+import {allowed,scopeChanges,scopeHandoff,verifyChecklistDestinations,normalizeChecklist} from './batch-scope-policy.js';
 import {ActionGate,recipeDigest,validateRecipe,type Recipe} from './batch-action-gate.js';
 import {CODEX_CLI_JS,batchProjectConfig,projectConfig} from './config.js';
 import {attachedBatchStorage,inspectProjectAttachment} from './project-authority-registry.js';
@@ -106,7 +107,7 @@ export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,fail
     'Authority source path: '+authority.sourcePath,'Treat this authority as governance context, not as permission to expand scope.']
   :['Verified canonical governance handoff: HOLD','Do not proceed without a verified canonical governance handoff.'];
  return ['GACM frozen batch '+p.batchId+' tranche '+t.id+' attempt '+attempt+'.',
-  ...governance,'Objective: '+t.objective,'Allowed: '+t.allowedPaths.join(', ')+'; forbidden: '+t.forbiddenPaths.join(', '),executionMode,
+  ...governance,'Objective: '+t.objective,'Allowed: '+t.allowedPaths.join(', ')+'; forbidden: '+t.forbiddenPaths.join(', '),...scopeHandoff(t),executionMode,
   'Do not reset, stash, commit, push, deploy, publish, use network, use other models, or use agents.',
   ...(p.businessDispatch==='BUSINESS_MCP_V1'?['READ-ONLY PILOT: do not modify any workspace file. Inspect and report only.']:[]),
   'Only the current approved tranche. Independent verification occurs outside Codex.',
@@ -117,10 +118,6 @@ function checkContract(c:CheckContract){
  for(const x of c.checks)if(!safeId.test(x.id)||!['npm','node','python'].includes(x.executable)||
     !Array.isArray(x.args)||!x.args.length||x.args.some(a=>typeof a!=='string'||!a||a.length>200||/[\r\n]/.test(a))||
     !Number.isSafeInteger(x.timeoutSeconds)||x.timeoutSeconds<1||x.timeoutSeconds>600)throw Error('UNSAFE_CHECK');
-}
-function pathMatch(pattern:string,name:string):boolean{
- const p=pattern.split('/').map(part=>part==='**'?'.*':part.replace(/[.*+?^{}()|[\]\\]/g,'\\$&').replace(/\\\*/g,'[^/]*'));
- return new RegExp('^'+p.join('/')+'$').test(name);
 }
 export async function snapshot(root:string,startSha:string){
  if(await git(root,'rev-parse','HEAD')!==startSha)throw Error('HEAD_DRIFT');
@@ -288,6 +285,7 @@ class LiveAdapters implements BatchAdapters{
  }
  async execute(p:BatchPlan,t:FrozenTranche,attempt:number,op:string,prior:Candidate|null,mode:ExecutionMode='INDEPENDENT_CHECK_REPAIR'):Promise<ExecutionReceipt>{
   await this.identity();
+  await verifyChecklistDestinations(this.worktree,t);
   if(p.existingWorkspace)await assertSignedWorkspaceBaseline(p,{lastCandidate:prior},this.worktree);
   const initial=await snapshot(this.worktree,p.startSha);
   const runId=p.batchId+'-'+t.id+'-'+attempt;
@@ -307,10 +305,22 @@ class LiveAdapters implements BatchAdapters{
     '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',
     '--output-last-message',finalFile,prompt],this.worktree,(p.maxSessionDurationSeconds??900)*1000);
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
-  const candidate=await snapshot(this.worktree,p.startSha);
+  let candidate=await snapshot(this.worktree,p.startSha);
   const finalText=await readFile(finalFile,'utf8').catch(()=>'');
   const blocked=r.code!==0||/(?:^|\n)RESULT:\s*(?:\n)?\s*(?:HOLD|BLOCKED|FAIL)/i.test(finalText);
-  if(!blocked)gate.recordResult(action,'EXECUTED',[path.join(this.proof,runId+'-codex.log')]);
+  if(!blocked){
+   const escapes=scopeChanges(initial.hashes,candidate.hashes).filter(n=>!allowed(t,n));
+   if(escapes.length===1&&p.projectAttachmentDigest&&!p.businessDispatch&&!p.standingAuthority){
+    const files=await cmd('git',['-C',this.worktree,'ls-files','--others','--exclude-standard','-z','--'],this.worktree);
+    if(files.code)throw Error('SCOPE_UNTRACKED_UNAVAILABLE');
+    const repaired=await normalizeChecklist(this.worktree,t,initial.hashes,candidate.hashes,
+     new Set(files.stdout.split('\0').filter(Boolean)),path.join(this.proof,runId+'-scope-normalization'),async()=>{
+      await this.identity();await this.assertStandingCurrent(p);
+     });
+    if(repaired)candidate=await snapshot(this.worktree,p.startSha);
+   }
+   gate.recordResult(action,'EXECUTED',[path.join(this.proof,runId+'-codex.log')]);
+  }
   return {runId,candidate:{workspaceId:this.worktree,sourceSha:p.startSha,changeDigest:candidate.digest,changedPaths:candidate.names},
     model:p.model,effort:p.reasoningEffort,status:blocked?'BLOCKED':'EXECUTED',
     failureReason:blocked?'EXECUTOR_EXIT_OR_HOLD_'+r.code:undefined};
@@ -318,8 +328,8 @@ class LiveAdapters implements BatchAdapters{
  async verifyCandidateScope(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt){
   const old=this.before.get(r.runId);if(!old)throw Error('MISSING_PRE_EXECUTION_SNAPSHOT');
   const x=await snapshot(this.worktree,p.startSha);if(x.digest!==r.candidate.changeDigest)throw Error('POST_EXECUTION_CANDIDATE_DRIFT');
-  const modified=[...new Set([...Object.keys(old),...Object.keys(x.hashes)])].filter(n=>old[n]!==x.hashes[n]);
-  for(const n of modified)if(!t.allowedPaths.some(p=>pathMatch(p,n))||t.forbiddenPaths.some(p=>pathMatch(p,n)))
+  const modified=scopeChanges(old,x.hashes);
+  for(const n of modified)if(!allowed(t,n))
     throw Error('TRANCHE_PATH_ESCAPED:'+n);
  }
  private async checks(t:FrozenTranche){
