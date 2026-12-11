@@ -4,6 +4,7 @@ on:
     branches:
       - activation/charter-business-mcp-20261209
       - activation/standing-workflow-20261209
+      - review/charter-v02-integrated-20261211
   workflow_dispatch:
 permissions:
   contents: read
