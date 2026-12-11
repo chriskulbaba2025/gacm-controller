@@ -153,6 +153,9 @@ export class JsonBatchStateStore {
 export class BatchCoordinator {
   constructor(private readonly adapters:BatchAdapters,private readonly store:JsonBatchStateStore,
     private readonly now:()=>Date=()=>new Date()){}
+  private expired(plan:BatchPlan,state:BatchState):boolean{
+    return this.now().getTime()-Date.parse(state.startedAt)>=plan.maxDurationSeconds*1000;
+  }
   async run(plan:BatchPlan):Promise<BatchState>{
     assertPlan(plan);
     return this.store.withLock(plan.batchId,()=>this.runLocked(plan));
@@ -187,7 +190,7 @@ export class BatchCoordinator {
       if(approval.status!=='PASS'||approval.digest!==digest||approval.authorityId!==plan.approval.authorityRecord)
         return stop('APPROVAL_MISSING_STALE_OR_UNTRUSTED');
       while(s.trancheIndex<plan.tranches.length){
-        if(this.now().getTime()-Date.parse(s.startedAt)>plan.maxDurationSeconds*1000)return stop('BATCH_DURATION_LIMIT');
+        if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         if(s.executionCount>=plan.maxExecutions)return stop('BATCH_EXECUTION_BUDGET_EXHAUSTED');
         const tranche=plan.tranches[s.trancheIndex];
         const attempt=(s.attempts[tranche.id]||0)+1;
@@ -198,11 +201,13 @@ export class BatchCoordinator {
         if(checked.status!=='PASS'||checked.digest!==digest||checked.authorityId!==plan.approval.authorityRecord)
           return stop('APPROVAL_REVOKED_OR_DRIFT');
         await this.adapters.preflight(plan,s);
+        if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         if(plan.standingAuthority||plan.projectAttachmentDigest){
           const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
           if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
             return stop(plan.standingAuthority?'STANDING_AUTHORITY_REVOKED_BEFORE_ACTION':'ATTACHED_AUTHORITY_REVOKED_BEFORE_ACTION');
         }
+        if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         s.phase=attempt===1?'EXECUTING':'REPAIRING';
         const opId=createHash('sha256').update(digest+':'+tranche.id+':'+attempt).digest('hex');
         s.inFlight={trancheId:tranche.id,operationId:opId};
@@ -226,12 +231,14 @@ export class BatchCoordinator {
            (s.lastCandidate&&s.lastCandidate.workspaceId!==receipt.candidate.workspaceId))
           return stop('WORKSPACE_OR_CANDIDATE_IDENTITY_DRIFT');
         if(receipt.status!=='EXECUTED')return stop('EXECUTOR_BLOCKED:'+(receipt.failureReason||'UNKNOWN'));
+        if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         if(plan.standingAuthority||plan.projectAttachmentDigest){
           const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
           if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
             return stop(plan.standingAuthority?'STANDING_AUTHORITY_REVOKED_BEFORE_VERIFICATION':'ATTACHED_AUTHORITY_REVOKED_BEFORE_VERIFICATION');
         }
         await this.adapters.verifyCandidateScope(plan,tranche,receipt);
+        if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         s.phase='VERIFYING';await this.store.save(s);
         const result=await this.adapters.verify(plan,tranche,receipt);
         if(result.runId!==receipt.runId||result.changeDigest!==receipt.candidate.changeDigest||
@@ -252,6 +259,7 @@ export class BatchCoordinator {
             if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
               return stop(plan.standingAuthority?'STANDING_AUTHORITY_REVOKED_BEFORE_ACCEPTANCE':'ATTACHED_AUTHORITY_REVOKED_BEFORE_ACCEPTANCE');
           }
+          if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
           s.accepted.push({trancheId:tranche.id,runId:receipt.runId,workspaceId:receipt.candidate.workspaceId,
             changeDigest:receipt.candidate.changeDigest,evidenceRefs:result.evidenceRefs});
           s.trancheIndex++;s.phase=s.trancheIndex===plan.tranches.length?'COMPLETE':'PENDING';

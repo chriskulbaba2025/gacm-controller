@@ -182,6 +182,11 @@ class LiveAdapters implements BatchAdapters{
  private gates=new Map<string,ActionGate>();
  private authority:AuthorityHandoff|null=null;
  private standingStartedAt:string|undefined;
+  private batchStartedAt:string|undefined;
+  private remainingBatchMs(){
+   if(!this.batchStartedAt)return Number.MAX_SAFE_INTEGER;
+   return Date.parse(this.batchStartedAt)+this.plan.maxDurationSeconds*1000-Date.now();
+  }
  private async assertStandingCurrent(p:BatchPlan){
   if(!p.standingAuthority&&!p.projectAttachmentDigest)return;
   const a=await verifyBatchApproval(p,frozenDigest(p),this.standingStartedAt);
@@ -214,6 +219,7 @@ class LiveAdapters implements BatchAdapters{
     throw Error('BATCH_WORKSPACE_DRIFT');
  }
  async preflight(p:BatchPlan,s:BatchState){
+   this.batchStartedAt=s.startedAt;
   const authority=await readCanonicalAuthority(this.authorityPath);
   if(this.authority&&this.authority.digest!==authority.digest)throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_DRIFT');
   this.authority=authority;
@@ -300,10 +306,12 @@ class LiveAdapters implements BatchAdapters{
   if(!this.authority)throw Error('CANONICAL_GOVERNANCE_HANDOFF_MISSING');
   const prompt=buildCodexPrompt(p,t,attempt,this.failure.get(t.id),mode,this.authority);
   await this.assertStandingCurrent(p);
-  const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',p.model,
+   const remaining=this.remainingBatchMs();
+   if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
+   const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',p.model,
     '-c','model_reasoning_effort="medium"','--sandbox',p.businessDispatch==='BUSINESS_MCP_V1'?'read-only':'workspace-write','-c','windows.sandbox="unelevated"',
     '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',
-    '--output-last-message',finalFile,prompt],this.worktree,(p.maxSessionDurationSeconds??900)*1000);
+     '--output-last-message',finalFile,prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining));
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
   let candidate=await snapshot(this.worktree,p.startSha);
   const finalText=await readFile(finalFile,'utf8').catch(()=>'');
@@ -341,7 +349,9 @@ class LiveAdapters implements BatchAdapters{
    const exe=process.platform==='win32'&&c.executable==='npm'?process.execPath:c.executable;
    const args=process.platform==='win32'&&c.executable==='npm'?
     [await resolveNpmCliOnWindows(),...c.args]:c.args;
-   const r=await cmd(exe,args,this.worktree,c.timeoutSeconds*1000).catch(e=>({code:-1,stdout:'',stderr:String(e)}));
+    const remaining=this.remainingBatchMs();
+    if(remaining<=0)return {status:'HOLD' as const,refs,reason:'BATCH_DURATION_LIMIT',family:c.id};
+    const r=await cmd(exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining)).catch(e=>({code:-1,stdout:'',stderr:String(e)}));
    const after=await snapshot(this.worktree,this.plan.startSha);
    const ref=path.join(this.proof,'verify-'+t.id+'-'+c.id+'-'+Date.now()+'.json');
    await writeFile(ref,JSON.stringify({check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,candidate:before.digest,after:after.digest})+'\n');

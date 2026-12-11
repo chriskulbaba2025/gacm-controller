@@ -39,14 +39,35 @@ export function parseProgressEvent(line: string): ProgressObservation {
   return { activity, meaningful, usage };
 }
 
-// Fail closed only before the first verified edit/test. Never call PASS on telemetry alone.
+// Apply the same bounded windows throughout the run. Telemetry never proves PASS.
 export function evaluateProgressGate(
-  elapsedMs: number,
-  inactiveMs: number,
-  meaningfulObserved: boolean
+  sinceMeaningfulMs: number,
+  inactiveMs: number
 ): StopReason | null {
-  if (meaningfulObserved) return null;
-  if (elapsedMs >= 150_000) return "NO_MEANINGFUL_PROGRESS";
+  if (sinceMeaningfulMs >= 150_000) return "NO_MEANINGFUL_PROGRESS";
   if (inactiveMs >= 60_000) return "NO_ACTIVITY";
   return null;
+}
+
+/** One rolling observation window, shared by the caller and deterministic tests. */
+export class ProgressWindow {
+  lastEventAt: number;
+  firstMeaningfulAt: number | null = null;
+  lastMeaningfulAt: number | null = null;
+
+  constructor(readonly startedAt: number) {
+    this.lastEventAt = startedAt;
+  }
+
+  observe(observed: ProgressObservation, now: number): void {
+    if (observed.activity) this.lastEventAt = now;
+    if (observed.meaningful) {
+      this.firstMeaningfulAt ??= now;
+      this.lastMeaningfulAt = now;
+    }
+  }
+
+  evaluate(now: number): StopReason | null {
+    return evaluateProgressGate(now - (this.lastMeaningfulAt ?? this.startedAt), now - this.lastEventAt);
+  }
 }

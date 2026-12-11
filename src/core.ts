@@ -44,7 +44,7 @@ import {
   type TerminalEvidence
 } from "./status-contract.js";
 
-import { evaluateProgressGate, parseProgressEvent, type StopReason } from "./progress-guard.js";
+import { ProgressWindow, parseProgressEvent, type StopReason } from "./progress-guard.js";
 
 const execFile = promisify(execFileCb);
 const activeProcesses = new Map<string, ChildProcess>();
@@ -947,10 +947,10 @@ export async function startCodexRun(
   let terminalHandled = false;
 
   // S2: JSONL telemetry is evidence, not proof of successful code or tests.
-  // Apply the early no-result gate to PRYSM only; other project launch paths stay unchanged.
+  // Apply the rolling progress gate to PRYSM only; other project launch paths stay unchanged.
   const progressStarted = Date.now();
-  let lastEventAt = progressStarted;
-  let firstMeaningfulAt: string | null = null;
+  const progress = new ProgressWindow(progressStarted);
+  const timestamp = (value: number | null) => value === null ? null : new Date(value).toISOString();
   let progressStopReason: StopReason | null = null;
   let tokenUsage: { inputTokens: number; outputTokens: number; cachedInputTokens: number } | null = null;
   let progressRemainder = "";
@@ -962,8 +962,7 @@ export async function startCodexRun(
       if (progressRemainder.length > 2_000_000) progressRemainder = ""; // bounded parser memory
       for (const line of records) {
         const observed = parseProgressEvent(line);
-        if (observed.activity) lastEventAt = Date.now();
-        if (observed.meaningful && firstMeaningfulAt === null) firstMeaningfulAt = new Date().toISOString();
+        progress.observe(observed, Date.now());
         if (observed.usage) tokenUsage = observed.usage;
       }
     });
@@ -971,13 +970,14 @@ export async function startCodexRun(
   const watchdog = project === "prysm" ? setInterval(() => {
     if (terminalHandled || progressStopReason !== null) return;
     const now = Date.now();
-    const stop = evaluateProgressGate(now - progressStarted, now - lastEventAt, firstMeaningfulAt !== null);
+    const stop = progress.evaluate(now);
     if (!stop) return;
     progressStopReason = stop;
     // This file is controller-authored, separate from Codex proof or terminal evidence.
     void writeFile(path.join(proofDir, "progress-stop.json"), JSON.stringify({
       runId, reason: stop, observedAt: new Date(now).toISOString(),
-      firstMeaningfulAt, tokenUsage: tokenUsage || "UNAVAILABLE",
+      firstMeaningfulAt: timestamp(progress.firstMeaningfulAt),
+      lastMeaningfulAt: timestamp(progress.lastMeaningfulAt), tokenUsage: tokenUsage || "UNAVAILABLE",
       result: "BLOCKED", source: "GACM_CONTROLLER_S2"
     }, null, 2) + "\n", "utf8").catch(() => undefined);
     if (child.pid) {
@@ -1077,11 +1077,12 @@ export async function startCodexRun(
     if (project === "prysm") {
       try {
         await writeFile(path.join(proofDir, "progress-summary.json"), JSON.stringify({
-          runId, result: status.state, firstMeaningfulAt,
+          runId, result: status.state, firstMeaningfulAt: timestamp(progress.firstMeaningfulAt),
+          lastMeaningfulAt: timestamp(progress.lastMeaningfulAt),
           elapsedMs: Date.now() - progressStarted,
           tokenUsage: tokenUsage || "UNAVAILABLE",
           controllerStop: progressStopReason,
-          outputEventsAvailable: lastEventAt > progressStarted,
+          outputEventsAvailable: progress.lastEventAt > progressStarted,
           source: "GACM_CONTROLLER_S2"
         }, null, 2) + "\n", "utf8");
       } catch { /* Never turn an observed terminal result into PASS because telemetry write failed. */ }
