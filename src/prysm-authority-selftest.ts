@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { PROJECTS } from "./config.js";
-import { assertNamedCleanGitIdentity, assertAcceptedPrysmRun, getProjectStatus, readGitIdentityAtRoot } from "./core.js";
+import { assertNamedCleanGitIdentity, assertAcceptedPrysmRun, assertPrysmAuthorityStatus, getProjectStatus, readGitIdentityAtRoot } from "./core.js";
 
 async function verify() {
   const expected = "aeb5a82cee9e915cc8846739b6d16e90990f6871";
@@ -33,6 +33,13 @@ async function verify() {
   assert.throws(() => assertNamedCleanGitIdentity({ ...identity, porcelain: " M unrelated.txt" }, "PRYSM launcher source"), /dirty worktree/);
   assert.throws(() => assertNamedCleanGitIdentity({ ...identity, configuredRoot: "C:\\wrong", observedRoot: identity.observedRoot }, "PRYSM launcher source"), /configured root differs/);
 
+  // Preserve the older main predicate coverage, under the newer exact named authority.
+  assert.doesNotThrow(() => assertPrysmAuthorityStatus(status));
+  assert.throws(() => assertPrysmAuthorityStatus({ ...status, remote: "https://github.com/example/old.git" }), /origin/);
+  assert.throws(() => assertPrysmAuthorityStatus({ ...status, branch: "old-dirty-branch" }), /exact named staging branch/);
+  assert.throws(() => assertPrysmAuthorityStatus({ ...status, branch: "" }), /exact named staging branch/);
+  assert.throws(() => assertPrysmAuthorityStatus({ ...status, sha: "c0460142224fd6f9cfd8262dd8816aa6ccd89ac7" }), /requires SHA/);
+  assert.throws(() => assertPrysmAuthorityStatus({ ...status, dirty: true }), /dirty/);
   console.log("PRYSM AUTHORITY CHECK PASS");
 }
 

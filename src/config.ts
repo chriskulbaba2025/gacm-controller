@@ -66,7 +66,7 @@ export const PROJECTS: Record<ProjectKey, ProjectConfig> = {
     expectedRemote: "https://github.com/chriskulbaba2025/prysm-staging-isolated.git",
     authoritativeRef: "repair/prysm-staging-writer-20261115",
     authoritativeSha: "aeb5a82cee9e915cc8846739b6d16e90990f6871",
-    allowDetachedHead: true,
+    allowDetachedHead: false,
     proofRoot: "C:\\Users\\kulba\\Downloads\\PRYSM-MCP-RUNS",
     executionRoot: "C:\\g\\p"
   },

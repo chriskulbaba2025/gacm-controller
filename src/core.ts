@@ -33,6 +33,7 @@ import {
   type WorkspaceBinding
 } from "./workspace-bootstrap.js";
 import { assertAcceptedAnalyticsSource } from "./analytics-authority.js";
+import { assertPrysmBrowserPlanAllowed, prysmBrowserGuardPrompt } from "./prysm-browser-guard.js";
 import {
   CONTROLLER_REPOSITORY_REMOTE,
   assertReadableRunStatus,
@@ -700,6 +701,7 @@ HARD CONSTRAINTS:
 - Write proof to: ${path.join(proofDir, "PROOF.md")}
 - Proof must include pre-run SHA, files changed, tests actually run with results, final SHA, remaining blockers, and whether production was untouched.
 - Never claim PASS, done, staging-ready, production-ready, or release-ready without the required proof.
+${prysmBrowserGuardPrompt(project)}
 
 PRE-RUN:
 branch: ${pre.branch}
@@ -725,7 +727,7 @@ Rules for the final five headings:
 `;
 }
 
-export function assertAcceptedPrysmRun(authorization: PrysmRunAuthorization | undefined, status: RepoStatus): void {
+export function assertAcceptedPrysmRun(authorization: PrysmRunAuthorization | undefined, status: Pick<RepoStatus, "root" | "remote" | "branch" | "sha" | "dirty">): void {
   const bindingName = authorization?.binding || "prysm";
   const cfg = PRYSM_BINDINGS[bindingName];
   if (!authorization ||
@@ -750,6 +752,12 @@ export function assertAcceptedPrysmRun(authorization: PrysmRunAuthorization | un
   }
 }
 
+/** Compatibility predicate for the ordinary named staging authority; never a launch grant. */
+export function assertPrysmAuthorityStatus(status: Pick<RepoStatus, "remote" | "expectedRemote" | "branch" | "sha" | "dirty">): void {
+  const cfg = PRYSM_BINDINGS.prysm;
+  assertAcceptedPrysmRun({ branch: cfg.authoritativeRef, sha: cfg.authoritativeSha }, { ...status, root: cfg.root });
+}
+
 export async function startCodexRun(
   project: ProjectKey,
   objective: string,
@@ -758,6 +766,7 @@ export async function startCodexRun(
   prysmAuthorization?: PrysmRunAuthorization,
   testOverrides?: StartCodexRunTestOverrides
 ): Promise<RunStatus> {
+  assertPrysmBrowserPlanAllowed(project, objective);
   const controllerSource = await getControllerSourceIdentity(project);
   if (activeRunId) {
     const current = await getCodexStatus(activeRunId);

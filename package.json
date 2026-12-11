@@ -6,6 +6,8 @@
   "scripts": {
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
+    "prysm:browser-guard:selftest": "tsx src/prysm-browser-guard-selftest.ts",
+    "prysm:authority:selftest": "tsx src/prysm-authority-selftest.ts",
     "selftest": "tsx src/selftest.ts",
     "gacm:authority:selftest": "tsx src/gacm-authority-selftest.ts",
     "workspace:selftest": "tsx src/workspace-bootstrap-selftest.ts",
@@ -19,6 +21,7 @@
     "project:attach": "tsx scripts/owner-attach-project.ts",
     "project:attachment:info": "tsx src/batch-cli.ts attach-info",
     "project:attachment:selftest": "tsx --test src/project-attachment-selftest.ts",
+    "workspace:path:selftest": "tsx src/workspace-path-selftest.ts",
     "workspace:resolve": "tsx src/manual-workspace.ts",
     "telegram": "tsx src/telegram-main.ts",
     "telegram:selftest": "tsx src/telegram-selftest.ts",

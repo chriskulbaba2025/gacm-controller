@@ -1,6 +1,7 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 export interface WorkspaceAuthority {
   runId: string;
@@ -68,10 +69,17 @@ function canonicalRepositoryIdentity(remote: string): string {
   return normalizeRemote(remote);
 }
 
-function safeRunLabel(value: string): string {
-  const safe = value.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
-  if (!safe) throw new Error("Workspace run identity is empty.");
-  return safe;
+function shortIdentity(prefix: string, value: string): string {
+  if (!value.trim()) throw new Error("Workspace identity is empty.");
+  return `${prefix}-${createHash("sha256").update(value, "utf8").digest("hex").slice(0, 20)}`;
+}
+
+export function workspaceDirectoryName(runId: string): string {
+  return shortIdentity("w", runId);
+}
+
+export function executionBranchName(repositoryRole: string, runId: string): string {
+  return shortIdentity("g", `${repositoryRole}\u0000${runId}`);
 }
 
 function isIsolatedClone(authority: WorkspaceAuthority): boolean {
@@ -232,9 +240,20 @@ export async function reconcileExecutionWorkspace(
 
   const base = path.resolve(authority.executionRoot);
   await mkdir(base, { recursive: true });
-  let workspacePath = path.join(base, safeRunLabel(authority.runId));
+  const workspaceName = workspaceDirectoryName(authority.runId);
+  const legacyName = authority.runId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+  let usingLegacy = Boolean(legacyName && legacyName !== workspaceName);
+  let workspacePath = path.join(base, usingLegacy ? legacyName : workspaceName);
   let suffix = 1;
-  while (await pathExists(workspacePath)) {
+  while (true) {
+    if (!(await pathExists(workspacePath))) {
+      if (!usingLegacy) break;
+      // Existing legacy paths are inspected, never created or relocated.
+      usingLegacy = false;
+      suffix = 1;
+      workspacePath = path.join(base, workspaceName);
+      continue;
+    }
     const existingBinding = await readBinding(workspacePath);
     if (existingBinding) {
       try { return await validateExactWorkspace(git, authority, workspacePath, existingBinding); }
@@ -256,7 +275,7 @@ export async function reconcileExecutionWorkspace(
         }
       }
     }
-    workspacePath = path.join(base, `${safeRunLabel(authority.runId)}-${suffix++}`);
+    workspacePath = path.join(base, `${usingLegacy ? legacyName : workspaceName}-${suffix++}`);
   }
 
   if (isIsolatedClone(authority)) {
@@ -285,7 +304,7 @@ export async function reconcileExecutionWorkspace(
     return { ...(await validateExactWorkspace(git, authority, workspacePath, binding)), created: true };
   }
 
-  const executionBranch = `governed/${safeRunLabel(authority.repositoryRole)}-${safeRunLabel(authority.runId)}`;
+  const executionBranch = executionBranchName(authority.repositoryRole, authority.runId);
   let branch = executionBranch;
   let branchSuffix = 1;
   while (true) {
