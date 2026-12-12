@@ -17,6 +17,9 @@ async function command(cwd:string,exe:string,args:string[]){
  });
 }
 test('real adapter runs signed 3-tranche local Git batch, failed audit then repair then advance',async()=>{
+ const inherited=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(GACM_|PRYSM_GACM_)/i.test(k)));
+ for(const key of Object.keys(inherited))delete process.env[key];
+ try{
  const root=await mkdtemp(path.join(os.tmpdir(),'gacm-live-'));
  const bare=path.join(root,'bare.git'),source=path.join(root,'source'),proof=path.join(root,'proof'),
   execRoot=path.join(root,'worktrees'),approvalDir=path.join(root,'approvals'),checks=path.join(root,'checks'),
@@ -110,8 +113,9 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  assert.equal((await verifyBatchApproval(plan as any,plan.approval.frozenDigest,new Date().toISOString())).status,'HOLD',
   'approval expiring inside the cumulative window must be rejected');
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...record,signature}));
- const state=await runApprovedBatch(plan as any);
+ const state=await runApprovedBatch(plan as any,undefined,{freshOnly:true});
  assert.equal(state.phase,'COMPLETE',state.reason || 'NO_REASON');
+ await assert.rejects(runApprovedBatch(plan as any,undefined,{freshOnly:true}),/SCHEDULER_EXISTING_BATCH_PROOF/);
  assert.equal(state.executionCount,4);
  assert.deepEqual(state.accepted.map(x=>x.trancheId),['T1','T2','T3']);
  assert.equal(state.attempts.T1,2);
@@ -151,4 +155,28 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  assert.equal(stopped.phase,'HOLD');
  assert.equal(stopped.trancheIndex,0);
  assert.match(stopped.reason||'',/TRANCHE_PATH_ESCAPED/);
+ // Real child-process timeout must HOLD without consuming a repair attempt.
+ const slow=structuredClone(plan);
+ slow.batchId='signed-fixture-003';
+ slow.approval.authorityRecord='batch-approval-timeout';
+ const slowContract={schema:'GACM_BATCH_VERIFIER_V1',checks:[{id:'timeout-T1',executable:'node',args:['-e','setTimeout(()=>{},10000)'],timeoutSeconds:1}]};
+ const slowDigest=sha(canonical(slowContract));
+ const slowRecipe=JSON.parse(await readFile(path.join(recipes,'T1.json'),'utf8'));
+ slowRecipe.steps[1].allowed_actions[0].parameter_constraints.exact.contractDigest=slowDigest;
+ await writeFile(path.join(checks,'T1.json'),JSON.stringify(slowContract));
+ await writeFile(path.join(recipes,'T1.json'),JSON.stringify(slowRecipe));
+ slow.tranches[0].verificationContractDigest=slowDigest;
+ slow.tranches[0].executionRecipeDigest=recipeDigest(slowRecipe);
+ slow.approval.frozenDigest=frozenDigest(slow as any);
+ const slowRecord={...record,batchId:slow.batchId,authorityId:slow.approval.authorityRecord,frozenDigest:slow.approval.frozenDigest};
+ await writeFile(path.join(approvalDir,slow.approval.authorityRecord+'.json'),JSON.stringify({...slowRecord,signature:sign(null,Buffer.from(canonical(slowRecord)),privateKey).toString('base64')}));
+ const slowState=await runApprovedBatch(slow as any,undefined,{freshOnly:true});
+ assert.equal(slowState.phase,'HOLD',slowState.reason??'NO_REASON');
+ assert.equal(slowState.reason,'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT');
+ assert.equal(slowState.executionCount,1);assert.deepEqual(slowState.familyAttempts,{});
+ assert.equal(slowState.accepted.length,0);
+ }finally{
+  for(const key of Object.keys(process.env))if(/^(GACM_|PRYSM_GACM_)/i.test(key))delete process.env[key];
+  Object.assign(process.env,inherited);
+ }
 });

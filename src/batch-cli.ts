@@ -1,10 +1,11 @@
 /** Local native CLI: one signed approval runs the whole bounded sequence. */
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {runApprovedBatch,inspectAttachedBatchProject} from './batch-live.js';
+import {runApprovedBatch,inspectAttachedBatchProject,runNextScheduledProduct} from './batch-live.js';
 import {type BatchPlan} from './batch-coordinator.js';
 import {batchProjectConfig} from './config.js';
 import {loadBoundBatchState} from './batch-proof.js';
+import type {SchedulePolicy} from './product-scheduling.js';
 
 async function main(){
  const [verb,arg1,arg2]=process.argv.slice(2);
@@ -19,6 +20,16 @@ async function main(){
    accepted:s.accepted.map(x=>x.trancheId),trancheIndex:s.trancheIndex,
    executions:s.executionCount,reason:s.reason??null},null,2)+'\n');
   if(s.phase!=='COMPLETE')process.exitCode=2;
+  return;
+ }
+ if(verb==='schedule-next'){
+  if(!arg1||arg2||!path.isAbsolute(arg1))throw Error('Usage: tsx src/batch-cli.ts schedule-next <absolute-schedule.json>');
+  const input=JSON.parse(await readFile(arg1,'utf8')) as {plans:string[];policy?:SchedulePolicy};
+  if(!Array.isArray(input.plans)||input.plans.length!==3||input.plans.some(x=>typeof x!=='string'||!path.isAbsolute(x)))throw Error('EXACT_ABSOLUTE_PRODUCT_PLANS_REQUIRED');
+  const plans=await Promise.all(input.plans.map(async f=>JSON.parse(await readFile(f,'utf8')) as BatchPlan));
+  const result=await runNextScheduledProduct(plans,input.policy);
+  process.stdout.write(JSON.stringify(result,null,2)+'\n');
+  if(result.decision.action!=='DISPATCH'||result.state?.phase!=='COMPLETE')process.exitCode=2;
   return;
  }
  if(verb==='status'){

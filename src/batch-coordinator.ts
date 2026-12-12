@@ -52,6 +52,8 @@ export interface BatchAdapters {
   revalidateAccepted(plan:BatchPlan,state:BatchState,candidate:Candidate):Promise<{
     status:BatchOutcome;issuerRole:string;candidateChangeDigest:string;acceptedTrancheIds:string[];evidenceRefs:string[];
   }>;
+  /** Reconcile the exact executor boundary before any recovery retry. */
+  reconcileExecutionEffect?(plan:BatchPlan,state:BatchState):Promise<'NO_EFFECT'|'RECONCILED'|'UNKNOWN'>;
 }
 export function canonical(value:unknown):string {
   if(Array.isArray(value))return '['+value.map(canonical).join(',')+']';
@@ -181,6 +183,16 @@ export class BatchCoordinator {
     // non-executor hold, or missing in-flight record remains terminal.
     recoveringExecutor=Boolean(s.reason?.startsWith('EXECUTOR_BLOCKED:')&&s.inFlight);
     if(recoveringExecutor){
+      if(!this.adapters.reconcileExecutionEffect)
+        return stop('EXECUTOR_EFFECT_RECONCILIATION_UNAVAILABLE');
+      const recoveryApproval=await this.adapters.verifyApproval(plan,digest,s.startedAt);
+      if(recoveryApproval.status!=='PASS'||recoveryApproval.digest!==digest||recoveryApproval.authorityId!==plan.approval.authorityRecord)
+        return stop('APPROVAL_MISSING_STALE_OR_UNTRUSTED');
+      try{await this.adapters.preflight(plan,s);}catch(error){
+        return stop('EXECUTOR_RECOVERY_BINDING_UNAVAILABLE:'+String(error instanceof Error?error.message:error));
+      }
+      if(await this.adapters.reconcileExecutionEffect(plan,s)==='UNKNOWN')
+        return stop('EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED');
       s.reason='RECOVERY_RECONCILIATION_PENDING';s.phase='PENDING';s.inFlight=null;await this.store.save(s);
     }else return s;
   }

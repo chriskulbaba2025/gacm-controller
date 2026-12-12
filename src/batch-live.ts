@@ -13,17 +13,20 @@ import {CODEX_CLI_JS,batchProjectConfig,projectConfig} from './config.js';
 import {attachedBatchStorage,inspectProjectAttachment} from './project-authority-registry.js';
 import {canonicalWorkspacePath,reconcileExecutionWorkspace,workspaceBindingPath,type WorkspaceBinding} from './workspace-bootstrap.js';
 import {assertAuthorizedExpenditure,writeExpenditureReceipt} from './execution-budget.js';
-import {batchProofLocation} from './batch-proof.js';
+import {batchProofLocation,loadBoundBatchState} from './batch-proof.js';
+import {executeNextProductPlan,type SchedulePolicy} from './product-scheduling.js';
 import {configuredBusinessTransport,consumeBusinessTicket} from './business-dispatch.js';
 import {frozenDigest,assertPlan} from './batch-coordinator.js';
 import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
 import {assertTrustedStandingStorage} from './trusted-storage.js';
+import {assertOperationalReadiness,executorBlocked} from './operational-readiness.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
 function eq(a:unknown,b:unknown){return canonical(a)===canonical(b);}
+type CommandResult={code:number;stdout:string;stderr:string;termination?:"TIMEOUT"|"SIGNAL"|"SPAWN_ERROR"};
 async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000){
- return new Promise<{code:number;stdout:string;stderr:string}>((resolve,reject)=>{
+ return new Promise<CommandResult>((resolve,reject)=>{
   const child=spawn(exe,args,{cwd,shell:false,windowsHide:true,env:{...process.env,GIT_TERMINAL_PROMPT:'0',npm_config_offline:'true'}});
   // Codex exec accepts the prompt as an argument, but still keeps its stdin
   // reader open unless the parent closes the pipe.  EOF is required for a
@@ -31,11 +34,12 @@ async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000){
   // into an apparent timeout with no receipt.
   child.stdin?.end();
   const out:Buffer[]=[],err:Buffer[]=[];
-  const timer=setTimeout(()=>child.kill(),timeoutMs);
+  let timedOut=false;
+  const timer=setTimeout(()=>{timedOut=true;child.kill();},timeoutMs);
   child.stdout?.on('data',(b:Buffer)=>out.push(b));child.stderr?.on('data',(b:Buffer)=>err.push(b));
   child.once('error',e=>{clearTimeout(timer);reject(e);});
-  child.once('close',n=>{clearTimeout(timer);resolve({code:n??-1,stdout:Buffer.concat(out).toString('utf8'),
-    stderr:Buffer.concat(err).toString('utf8')});});
+  child.once('close',(n,signal)=>{clearTimeout(timer);resolve({code:n??-1,stdout:Buffer.concat(out).toString('utf8'),
+    stderr:Buffer.concat(err).toString('utf8'),termination:timedOut?"TIMEOUT":signal?"SIGNAL":undefined});});
  });
 }
 async function resolveNpmCliOnWindows():Promise<string>{
@@ -51,7 +55,7 @@ async function resolveNpmCliOnWindows():Promise<string>{
 }
 async function git(cwd:string,...args:string[]){
  const r=await cmd('git',['-C',cwd,...args],cwd,30000);
- if(r.code!==0)throw Error('GIT_CHECK_FAILED:'+r.stderr.slice(0,200));
+ if(r.termination||r.code!==0)throw Error('GIT_CHECK_FAILED:'+r.stderr.slice(0,200));
  return r.stdout.trim();
 }
 export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStartedAt?:string){
@@ -280,9 +284,19 @@ class LiveAdapters implements BatchAdapters{
    }
   }
   await this.identity();
-  const auth=await cmd(process.execPath,[CODEX_CLI_JS,'login','status'],this.worktree,30000);
-  if(auth.code||!/Logged in using ChatGPT/i.test(auth.stdout+'\n'+auth.stderr))throw Error('SUBSCRIPTION_AUTH_NOT_VERIFIED');
-  for(const t of p.tranches){await this.contract(t);await this.loadRecipe(t);}
+   await assertOperationalReadiness({workspaceRoot:this.worktree,proofRoot:this.proof,
+    dependencyStage:process.env.GACM_OFFLINE_DEPENDENCY_STAGE});
+   const auth=await cmd(process.execPath,[CODEX_CLI_JS,'login','status'],this.worktree,30000);
+  if(auth.termination||auth.code||!/Logged in using ChatGPT/i.test(auth.stdout+'\n'+auth.stderr))throw Error('SUBSCRIPTION_AUTH_NOT_VERIFIED');
+  const executables=new Set<Check['executable']>();
+  for(const t of p.tranches){const contract=await this.contract(t);await this.loadRecipe(t);for(const c of contract.checks)executables.add(c.executable);}
+  for(const executable of executables){
+    const exe=process.platform==='win32'&&executable==='npm'?process.execPath:executable;
+    const args=process.platform==='win32'&&executable==='npm'?[await resolveNpmCliOnWindows(),'--version']:['--version'];
+    const remaining=this.remainingBatchMs();if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
+    const available=await cmd(exe,args,this.worktree,Math.min(15000,remaining)).catch(()=>null);
+    if(!available||available.code!==0||available.termination)throw Error('VERIFIER_EXECUTABLE_UNAVAILABLE:'+executable);
+  }
   if(p.existingWorkspace){await assertSignedWorkspaceBaseline(p,s,this.worktree);return;}
   const current=await snapshot(this.worktree,p.startSha);
   if(!s.lastCandidate&&current.names.length)throw Error('UNRECONCILED_INITIAL_CANDIDATE');
@@ -315,7 +329,7 @@ class LiveAdapters implements BatchAdapters{
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
   let candidate=await snapshot(this.worktree,p.startSha);
   const finalText=await readFile(finalFile,'utf8').catch(()=>'');
-  const blocked=r.code!==0||/(?:^|\n)RESULT:\s*(?:\n)?\s*(?:HOLD|BLOCKED|FAIL)/i.test(finalText);
+  const blocked=!!r.termination||executorBlocked(r.code,finalText);
   if(!blocked){
    const escapes=scopeChanges(initial.hashes,candidate.hashes).filter(n=>!allowed(t,n));
    if(escapes.length===1&&p.projectAttachmentDigest&&!p.businessDispatch&&!p.standingAuthority){
@@ -351,12 +365,13 @@ class LiveAdapters implements BatchAdapters{
     [await resolveNpmCliOnWindows(),...c.args]:c.args;
     const remaining=this.remainingBatchMs();
     if(remaining<=0)return {status:'HOLD' as const,refs,reason:'BATCH_DURATION_LIMIT',family:c.id};
-    const r=await cmd(exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining)).catch(e=>({code:-1,stdout:'',stderr:String(e)}));
+    const r:CommandResult=await cmd(exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining)).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:"SPAWN_ERROR"}));
    const after=await snapshot(this.worktree,this.plan.startSha);
    const ref=path.join(this.proof,'verify-'+t.id+'-'+c.id+'-'+Date.now()+'.json');
-   await writeFile(ref,JSON.stringify({check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,candidate:before.digest,after:after.digest})+'\n');
+   await writeFile(ref,JSON.stringify({check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,termination:r.termination??null,candidate:before.digest,after:after.digest})+'\n');
    refs.push(ref);
    if(before.digest!==after.digest)return {status:'HOLD' as const,refs,reason:'VERIFIER_MUTATED_CANDIDATE',family:c.id};
+   if(r.termination||r.code<0)return {status:'HOLD' as const,refs,reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+(r.termination??'NO_EXIT_STATUS'),family:c.id};
    if(r.code)return {status:'FAIL' as const,refs,
     reason:`${c.id}: expected exit code 0; actual exit code ${r.code}; ${r.stderr.slice(0,300)||r.stdout.slice(0,300)||'no verifier output'}`,
     family:c.id};
@@ -392,6 +407,13 @@ class LiveAdapters implements BatchAdapters{
   return {status:'PASS' as const,issuerRole:'INDEPENDENT_VERIFIER',candidateChangeDigest:c.changeDigest,
    acceptedTrancheIds:ids,evidenceRefs:refs};
  }
+  async reconcileExecutionEffect(p:BatchPlan,s:BatchState){
+   if(!s.inFlight||p.maxProviderSpendUsd!==0||p.businessDispatch)return 'UNKNOWN' as const;
+   const current=await snapshot(this.worktree,p.startSha);
+   if(s.lastCandidate&&current.digest===s.lastCandidate.changeDigest)return 'NO_EFFECT' as const;
+   if(!s.lastCandidate&&current.names.length===0)return 'NO_EFFECT' as const;
+   return 'UNKNOWN' as const;
+  }
 }
 /** Read-only planning input; neither attachment nor discovery authorizes execution. */
 export async function inspectAttachedBatchProject(project:string,branch?:string){
@@ -402,7 +424,7 @@ export async function inspectAttachedBatchProject(project:string,branch?:string)
  return {...projectInfo,governanceCommit:authority.commit,governanceDigest:authority.digest};
 }
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
-export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown):Promise<BatchState>{
+export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean}={}):Promise<BatchState>{
  assertPlan(plan);
  batchProjectConfig(plan.project,plan);
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
@@ -413,6 +435,11 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
  if(plan.standingAuthority)await assertTrustedStandingStorage(root,projectConfig('gacm').proofRoot);
  const release=await acquireExecutionLock(projectConfig('gacm').proofRoot,'batch-'+plan.batchId);
  try{
+  if(options.freshOnly){
+   if(await proofPathExists(proof))throw Error('SCHEDULER_EXISTING_BATCH_PROOF');
+   const digest=frozenDigest(plan),approval=await verifyBatchApproval(plan,digest);
+   if(approval.status!=='PASS'||approval.digest!==digest||approval.authorityId!==plan.approval.authorityRecord)throw Error('SCHEDULER_AUTHORITY_CHANGED_BEFORE_DISPATCH');
+  }
   if(plan.businessDispatch!==undefined||dispatchAssertion!==undefined){
    const approval=await verifyBatchApproval(plan,frozenDigest(plan));
    if(approval.status!=='PASS'||approval.authorityId!==plan.approval.authorityRecord)throw Error('BATCH_HUMAN_APPROVAL_NOT_VERIFIED');
@@ -432,4 +459,32 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
   return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory)).run(plan);
  }finally{await release();}
+}
+
+
+async function proofPathExists(p:string):Promise<boolean>{
+ try{await lstat(p);return true;}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return false;throw e;}
+}
+/** One scheduling decision, using the same native signed batch and lock boundaries. */
+export async function runNextScheduledProduct(plans:readonly BatchPlan[],policy:SchedulePolicy={}){
+ return executeNextProductPlan(plans,{
+  busy:()=>proofPathExists(path.join(projectConfig('gacm').proofRoot,'.gacm-execution.lock')),
+  inspect:async p=>{
+   batchProjectConfig(p.project,p);
+   const {proofDirectory}=batchProofLocation(p.project,p.batchId);
+   const exists=await proofPathExists(proofDirectory);
+   const state=await loadBoundBatchState(p.project,p.batchId);
+   if(state||exists)return {state,proofExists:exists,approved:false,current:false};
+   const approval=await verifyBatchApproval(p,frozenDigest(p));
+   const approved=approval.status==='PASS'&&approval.digest===frozenDigest(p)&&approval.authorityId===p.approval.authorityRecord;
+   if(!approved)return {state:null,proofExists:false,approved:false,current:false};
+   const id=await inspectAttachedBatchProject(p.project,p.approvedBranch);
+   const storage=attachedBatchStorage(),authority=await readCanonicalAuthority(storage.authority);
+   const remoteGovernance=await git(id.repositoryRoot,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+   const current=id.startSha===p.startSha&&sameRemote(id.repository,p.repository)&&id.projectAttachmentDigest===p.projectAttachmentDigest&&
+    authority.commit===p.governanceCommit&&authority.digest===p.governanceDigest&&remoteGovernance.split(/\s+/)[0]===p.governanceCommit;
+   return {state:null,proofExists:false,approved,current};
+  },
+  dispatchFresh:p=>runApprovedBatch(p,undefined,{freshOnly:true})
+ },policy);
 }

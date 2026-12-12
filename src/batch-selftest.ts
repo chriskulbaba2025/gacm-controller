@@ -36,7 +36,8 @@ function adapters(over:Partial<BatchAdapters>={},events:string[]=[]):BatchAdapte
     changeDigest:r.candidate.changeDigest,contractDigest:t.verificationContractDigest,evidenceRefs:['proof']}),
   revalidateAccepted:async(p,s,c)=>({status:'PASS',issuerRole:'INDEPENDENT_VERIFIER',
     candidateChangeDigest:c.changeDigest,acceptedTrancheIds:s.accepted.map(x=>x.trancheId),
-    evidenceRefs:['recheck']}),...over};
+    evidenceRefs:['recheck']}),
+  reconcileExecutionEffect:async()=> 'NO_EFFECT' as const,...over};
 }
 async function runner(over:Partial<BatchAdapters>={},events:string[]=[]){
  const store=new JsonBatchStateStore(await mkdtemp(path.join(os.tmpdir(),'gacm-batch-')));
@@ -110,6 +111,24 @@ test('executor-blocked T3 resumes after accepted prior tranches',async()=>{
  assert.deepEqual(events.filter(x=>x.startsWith('T')),['T3:2:same-worktree']);
  assert.deepEqual(resumed.accepted.map(x=>x.trancheId),['T1','T2','T3']);
 });
+test('executor recovery fails closed without effect reconciliation',async()=>{
+ const p=plan(2),r=await runner({reconcileExecutionEffect:undefined});
+ const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:p.batchId,
+  frozenDigest:frozenDigest(p),phase:'HOLD',trancheIndex:0,attempts:{T1:1},familyAttempts:{},executionCount:1,
+  reservedSpendUsd:0,actualSpendUsd:0,startedAt:new Date().toISOString(),inFlight:{trancheId:'T1',operationId:'op',runId:'run'},accepted:[],lastCandidate:null,
+  reason:'EXECUTOR_BLOCKED:EXECUTOR_EXIT_OR_HOLD_1'};
+ await r.store.save(state);const stopped=await r.run.run(p);
+ assert.equal(stopped.phase,'HOLD');assert.equal(stopped.reason,'EXECUTOR_EFFECT_RECONCILIATION_UNAVAILABLE');
+});
+test('executor recovery fails closed when effect is unknown',async()=>{
+ const p=plan(2),r=await runner({reconcileExecutionEffect:async()=> 'UNKNOWN'});
+ const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:p.batchId,
+  frozenDigest:frozenDigest(p),phase:'HOLD',trancheIndex:0,attempts:{T1:1},familyAttempts:{},executionCount:1,
+  reservedSpendUsd:0,actualSpendUsd:0,startedAt:new Date().toISOString(),inFlight:{trancheId:'T1',operationId:'op',runId:'run'},accepted:[],lastCandidate:null,
+  reason:'EXECUTOR_BLOCKED:EXECUTOR_EXIT_OR_HOLD_1'};
+ await r.store.save(state);const stopped=await r.run.run(p);
+ assert.equal(stopped.phase,'HOLD');assert.equal(stopped.reason,'EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED');
+});
 test('missing signature cannot approve and valid Ed25519 signature can',async()=>{
  const p=plan(),root=await mkdtemp(path.join(os.tmpdir(),'gacm-sign-'));
  const {privateKey,publicKey}=generateKeyPairSync('ed25519');
@@ -179,4 +198,12 @@ test('cumulative expenditure reservation stops before the paid ceiling',async()=
 test('nonzero expenditure requires an independent cost receipt',async()=>{
  const p=plan(2);p.maxProviderSpendUsd=5;p.estimatedProviderSpendUsd=1;p.approval.frozenDigest=frozenDigest(p);
  const r=await runner();const s=await r.run.run(p);assert.equal(s.phase,'HOLD');assert.equal(s.reason,'COST_RECEIPT_UNAVAILABLE');
+});
+
+test('verifier infrastructure HOLD does not dispatch another repair or classify a code failure',async()=>{
+ const events:string[]=[],p=plan(2),r=await runner({verify:async(_p,t,receipt)=>({status:'HOLD',issuerRole:'INDEPENDENT_VERIFIER',runId:receipt.runId,changeDigest:receipt.candidate.changeDigest,contractDigest:t.verificationContractDigest,evidenceRefs:['infrastructure-receipt'],reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT',defectFamily:'check'})},events);
+ const state=await r.run.run(p);
+ assert.equal(state.phase,'HOLD');assert.equal(state.reason,'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT');
+ assert.equal(state.executionCount,1);assert.deepEqual(state.familyAttempts,{});assert.equal(state.accepted.length,0);
+ assert.deepEqual(events.filter(x=>x.startsWith('T')),['T1:1:NEW']);
 });
