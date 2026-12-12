@@ -18,14 +18,34 @@ export interface OperationalReadinessReport {
 }
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
-const physical = async (value: string) => {
-  const s = await lstat(value);
-  const resolved=path.resolve(value);
-  const real=await realpath(value);
-  const comparable=(v:string)=>process.platform==='win32'?v.toLowerCase():v;
-  if (s.isSymbolicLink()||comparable(real)!==comparable(resolved)) throw new Error("OPERATIONAL_READINESS_SYMLINK_DENIED");
-  return resolved;
-};
+const comparable=(v:string)=>process.platform==="win32"?path.normalize(v).toLowerCase():path.normalize(v);
+const samePath=(a:string,b:string)=>comparable(a)===comparable(b);
+const denied=()=>new Error("OPERATIONAL_READINESS_SYMLINK_DENIED");
+
+/** Resolve only physical path components. Windows 8.3 names are aliases, not links.
+ * A changed spelling must stay in the same physical parent and identify the same
+ * file on the same volume. Never accept a junction or symlink at any depth. */
+export async function physicalReadinessPath(value:string):Promise<string>{
+  const resolved=path.resolve(value),root=path.parse(resolved).root;
+  let parent=await realpath(root);
+  if(!samePath(root,parent)||(await lstat(root)).isSymbolicLink())throw denied();
+  for(const part of resolved.slice(root.length).split(path.sep).filter(Boolean)){
+    const input=path.join(parent,part),info=await lstat(input,{bigint:true});
+    if(info.isSymbolicLink())throw denied();
+    const actual=await realpath(input);
+    if(!samePath(input,actual)){
+      if(process.platform!=="win32"||!samePath(path.dirname(actual),parent)||
+         !/^[A-Za-z0-9!#$%&'()@^_{}~-]{1,8}(?:[.][A-Za-z0-9!#$%&'()@^_{}~-]{1,3})?$/.test(part))
+        throw denied();
+      const target=await lstat(actual,{bigint:true});
+      if(target.isSymbolicLink()||info.ino===0n||info.dev!==target.dev||info.ino!==target.ino)
+        throw denied();
+    }
+    parent=actual;
+  }
+  return parent;
+}
+const physical=physicalReadinessPath;
 
 export function classifyOptionalMcpStartup(error: unknown, requiredExternalIdentity = false): "OPTIONAL_IDENTITY_UNAVAILABLE" | "REQUIRED_EXTERNAL_IDENTITY_UNAVAILABLE" | "AVAILABLE" {
   if (!error) return "AVAILABLE";
@@ -49,21 +69,23 @@ export function executorBlocked(exitCode: number, finalText: string): boolean {
 }
 
 async function assertWritable(root: string): Promise<void> {
-  await physical(root);
-  const probe = path.join(root, `.gacm-readiness-${process.pid}-${Date.now()}.tmp`);
+  const canonical=await physical(root);
+  const probe = path.join(canonical, `.gacm-readiness-${process.pid}-${Date.now()}.tmp`);
   await writeFile(probe, "readiness\n", { flag: "wx" });
   await rm(probe, { force: true });
 }
 
 async function assertOfflineStage(workspaceRoot: string, stage: string): Promise<void> {
-  const workspace = path.resolve(workspaceRoot);
+  const workspace = await physical(workspaceRoot);
   const staged = await physical(stage);
-  if (staged === workspace || staged.startsWith(workspace + path.sep) || workspace.startsWith(staged + path.sep))
+  const w=comparable(workspace),s=comparable(staged);
+  const inside=(child:string,base:string)=>child.startsWith(base.endsWith(path.sep)?base:base+path.sep);
+  if (s===w || inside(s,w) || inside(w,s))
     throw new Error("OFFLINE_DEPENDENCY_STAGE_MUST_BE_ISOLATED");
   const lockfile = path.join(workspace, "package-lock.json");
   const lockDigest = sha256(await readFile(lockfile));
   const marker = path.join(staged, "lockfile.sha256");
-  const recorded = (await readFile(marker, "utf8")).trim();
+  const recorded = (await readFile(await physical(marker), "utf8")).trim();
   if (recorded !== lockDigest) throw new Error("OFFLINE_DEPENDENCY_LOCKFILE_MISMATCH");
   await physical(path.join(staged, "node_modules"));
 }
@@ -76,7 +98,7 @@ async function existsPhysical(p:string):Promise<boolean>{
   await physical(p);return true;
 }
 async function assertWorkspaceDependencies(workspaceRoot:string,stage?:string):Promise<OperationalReadinessReport["dependency"]>{
-  const workspace=path.resolve(workspaceRoot);
+  const workspace=await physical(workspaceRoot);
   const manifestPath=path.join(workspace,'package.json'),lockPath=path.join(workspace,'package-lock.json');
   const hasManifest=await existsPhysical(manifestPath),hasLock=await existsPhysical(lockPath);
   if(!hasManifest&&!hasLock){if(stage)throw Error('OFFLINE_DEPENDENCY_STAGE_WITHOUT_MANIFEST');return 'NOT_REQUIRED';}

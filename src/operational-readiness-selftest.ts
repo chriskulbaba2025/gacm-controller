@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, lstat, realpath, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { assertOperationalReadiness, executorBlocked, parseExecutorVerdict } from "./operational-readiness.js";
+import { assertOperationalReadiness, executorBlocked, parseExecutorVerdict, physicalReadinessPath } from "./operational-readiness.js";
 import { BatchCoordinator, JsonBatchStateStore, frozenDigest, type BatchAdapters, type BatchPlan } from "./batch-coordinator.js";
 import { nextProduct, type ProductScheduleEntry } from "./product-scheduling.js";
 
@@ -124,4 +124,42 @@ test("product-only blocker is preserved while shared blocker stops the sequence"
   assert.deepEqual(nextProduct(entries, true), { action: "DISPATCH", product: "GENSEN", reason: "NEXT_APPROVED_NATIVE_PLAN" });
   entries[1].state = "BLOCKED"; entries[1].block = "SHARED";
   assert.deepEqual(nextProduct(entries, true), { action: "STOP_SHARED_BLOCK", reason: "SHARED_PREREQUISITE_BLOCKED:GENSEN" });
+});
+
+
+test("physical readiness rejects links and linked ancestors even in dependency-free trees",async()=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),"gacm-physical-"));
+ try{
+  const target=path.join(root,"target"),proof=path.join(root,"proof"),alias=path.join(root,"alias");
+  await mkdir(path.join(target,"nested"),{recursive:true});await mkdir(proof);
+  await symlink(target,alias,process.platform==="win32"?"junction":"dir");
+  await assert.rejects(physicalReadinessPath(alias),/OPERATIONAL_READINESS_SYMLINK_DENIED/);
+  await assert.rejects(physicalReadinessPath(path.join(alias,"nested")),/OPERATIONAL_READINESS_SYMLINK_DENIED/);
+  await assert.rejects(assertOperationalReadiness({workspaceRoot:path.join(alias,"nested"),proofRoot:proof,env:{}}),/OPERATIONAL_READINESS_SYMLINK_DENIED/);
+  await assert.rejects(assertOperationalReadiness({workspaceRoot:target,proofRoot:path.join(alias,"nested"),env:{}}),/OPERATIONAL_READINESS_SYMLINK_DENIED/);
+  assert.equal(await physicalReadinessPath(path.join(target,"nested")),await realpath(path.join(target,"nested")));
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+test("dependency stage cannot overlap the physical workspace under a different spelling",async()=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),"gacm-physical-stage-"));
+ try{
+  const proof=path.join(root,"proof"),stage=path.join(root,"stage");
+  await mkdir(proof);await mkdir(stage);await stagedFixture(root);
+  await assert.rejects(assertOperationalReadiness({workspaceRoot:root,proofRoot:proof,dependencyStage:stage,env:{}}),/OFFLINE_DEPENDENCY_STAGE_MUST_BE_ISOLATED/);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+test("Windows ordinary short-name aliases resolve physically without enabling junctions",{skip:process.platform!=="win32"},async t=>{
+ // This is read-only; an existing standard OS directory may have an 8.3 name.
+ // Hosted runners may also expose a short-name TEMP path. No hardcoded allowance.
+ const drive=path.parse(process.execPath).root;
+ const candidates=[os.tmpdir(),path.join(drive,"PROGRA~1"),path.join(drive,"PROGRA~2")];
+ let exercised=0;
+ for(const input of candidates){
+  let actual:string;
+  try{actual=await realpath(input);}catch(e){if((e as NodeJS.ErrnoException).code==="ENOENT")continue;throw e;}
+  if((await lstat(input)).isSymbolicLink()||path.normalize(input).toLowerCase()===path.normalize(actual).toLowerCase())continue;
+  assert.equal(await physicalReadinessPath(input),actual);exercised++;
+ }
+ if(!exercised)t.diagnostic("8.3 aliases unavailable on this filesystem; real junction negative tests still ran");
+ else t.diagnostic("Physical Windows aliases verified: "+exercised);
 });
