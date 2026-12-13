@@ -1,7 +1,8 @@
 /** Native cross-process admission. Project leases coexist only across isolated
  * signed local repositories. Legacy/shared/maintenance operations are exclusive.
  * Crashed or malformed leases fail closed; no timeout-based ownership stealing. */
-import { mkdir, open, readFile, rm, lstat, realpath, readdir } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, lstat, readdir } from 'node:fs/promises';
+import {physicalReadinessPath} from './operational-readiness.js';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -20,8 +21,8 @@ function repositoryKey(v:string){
 }
 async function physicalDir(p:string){
  if(!path.isAbsolute(p))throw Error('PROJECT_LEASE_PATH_NOT_ABSOLUTE');
- const abs=path.resolve(p),s=await lstat(abs),actual=await realpath(abs);
- if(!s.isDirectory()||s.isSymbolicLink()||key(actual)!==key(abs))throw Error('PROJECT_LEASE_PHYSICAL_IDENTITY_DENIED');
+ const actual=await physicalReadinessPath(p),s=await lstat(actual);
+ if(!s.isDirectory()||s.isSymbolicLink())throw Error('PROJECT_LEASE_PHYSICAL_IDENTITY_DENIED');
  return key(actual);
 }
 export async function makeProjectResources(project:string,repository:string,batchId:string,roots:string[]):Promise<ProjectResources>{
@@ -50,8 +51,8 @@ async function create(file:string,record:Lease|ProjectLease):Promise<()=>Promise
  })();
 }
 async function storage(root:string){
- await mkdir(root,{recursive:true});await physicalDir(root);
- const dir=path.join(root,leaseDir);
+ await mkdir(root,{recursive:true});const physicalRoot=await physicalDir(root);
+ const dir=path.join(physicalRoot,leaseDir);
  await mkdir(dir,{recursive:true});await physicalDir(dir);return dir;
 }
 async function active(dir:string):Promise<ProjectLease[]>{

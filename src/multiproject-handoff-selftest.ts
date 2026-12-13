@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,mkdtemp,readFile,writeFile,rm,readdir} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,writeFile,rm,readdir,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,executionBusy,projectResourcesConflict} from './execution-lock.js';
@@ -84,5 +84,23 @@ test('durable failure handoff is candidate-bound and rejects missing or changed 
   await assert.rejects(readIndependentFailure(f.proof,p,t,1,candidate),/CONTENT_DRIFT/);
   await rm(recordPath);
   await assert.rejects(readIndependentFailure(f.proof,p,t,1,candidate),/ENOENT/);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('lease storage resolves physical TEMP aliases but rejects linked ancestors',async()=>{
+ const f=await fixture();
+ try{
+  await mkdir(f.proof,{recursive:true});
+  const physical=await realpath(f.proof);
+  const release=await acquireProjectExecutionLock(f.proof,'temp-path-lease',f.resources[0]);
+  try{
+   assert.equal(await executionBusy(physical),true);
+   await assert.rejects(acquireProjectExecutionLock(physical,'same-physical-lease',f.resources[0]),/PROJECT_EXECUTION_RESOURCE_BUSY/);
+  }finally{await release();}
+  const alias=path.join(f.root,'linked-proof');
+  await symlink(f.proof,alias,process.platform==='win32'?'junction':'dir');
+  await assert.rejects(acquireExecutionLock(alias,'linked-proof-lock'),/OPERATIONAL_READINESS_SYMLINK_DENIED/);
+  await assert.rejects(makeProjectResources('alias-project','https://github.com/example/alias','alias-batch',[alias,f.resources[0].roots[0]]),/OPERATIONAL_READINESS_SYMLINK_DENIED/);
+  assert.equal(await executionBusy(f.proof),false);
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
