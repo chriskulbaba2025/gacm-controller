@@ -33,7 +33,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await writeFile(path.join(source,'checker.mjs'),
   "import fs from 'node:fs';import path from 'node:path';"+
   "const file=path.join(process.cwd(),'src',process.argv[2]+'.txt');"+
-  "process.exit(fs.existsSync(file)&&fs.readFileSync(file,'utf8')==='PASS'?0:1);");
+  "const pass=fs.existsSync(file)&&fs.readFileSync(file,'utf8')==='PASS'; if(!pass){console.log('not ok 52 - fixture actual verifier failure\\n  ---\\n  error: precise failure at checker.mjs:1:1\\n  ...');console.error('generic wrapper error '.repeat(200));}process.exit(pass?0:1);");
  await writeFile(path.join(source,'package.json'),JSON.stringify({private:true,scripts:{'check-T1':'node checker.mjs T1','check-T2':'node checker.mjs T2','check-T3':'node checker.mjs T3'}}));
  await command(source,'git',['add','.']);await command(source,'git',['commit','-m','base']);
  await command(source,'git',['remote','add','origin',bare]);
@@ -47,6 +47,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  "const dir=a[a.indexOf('-C')+1],final=a[a.indexOf('--output-last-message')+1];"+
  "const prompt=a[a.length-1],m=prompt.match(/tranche (T[1-3]) attempt (\\d+)/);"+
  "if(!m)process.exit(3);"+
+ "if(m[1]==='T1'&&m[2]==='2'&&(!prompt.includes('precise failure at checker.mjs:1:1')||!prompt.includes('Independent verifier receipt:')))process.exit(4);"+
  "fs.mkdirSync(path.join(dir,'src'),{recursive:true});"+
  "fs.writeFileSync(path.join(dir,'src',m[1]+'.txt'),m[1]==='T1'&&m[2]==='1'?'FAIL':'PASS');"+
  "if(prompt.includes('signed-fixture-002'))fs.writeFileSync(path.join(dir,'.env'),'UNAUTHORIZED=1');"+

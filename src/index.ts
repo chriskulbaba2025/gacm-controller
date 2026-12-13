@@ -175,7 +175,7 @@ function createServer(): McpServer {
   server.registerTool(
     "run_approved_batch",
     {
-      description: "Launch one signed, frozen, zero-substitution autonomous batch. Poll batch_status for terminal acceptance.",
+      description: "Launch a signed, frozen, zero-substitution autonomous batch. Independent owner-attached zero-spend projects may run concurrently; conflicting resources remain locked. Poll batch_status for terminal acceptance.",
       inputSchema: z.object({ plan: z.unknown(), dispatchAssertion: z.unknown().optional() })
     },
     async ({ plan: raw, dispatchAssertion }) => {

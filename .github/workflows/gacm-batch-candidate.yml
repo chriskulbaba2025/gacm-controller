@@ -27,6 +27,7 @@ jobs:
       - run: npm run batch:selftest
       - run: npx tsx --test src/standing-approval-selftest.ts src/trusted-storage-selftest.ts
       - run: npm run batch:live:selftest
+      - run: npx tsx --test src/multiproject-handoff-selftest.ts src/batch-repair-handoff-selftest.ts
       - run: npm run batch:status -- sandbox missing-batch
       - run: npm run result:selftest
       - run: npm run workspace:selftest

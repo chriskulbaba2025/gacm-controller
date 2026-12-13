@@ -46,6 +46,7 @@ import {
 } from "./status-contract.js";
 
 import { ProgressWindow, parseProgressEvent, type StopReason } from "./progress-guard.js";
+import {acquireExecutionLock} from "./execution-lock.js";
 
 const execFile = promisify(execFileCb);
 const activeProcesses = new Map<string, ChildProcess>();
@@ -827,6 +828,10 @@ export async function startCodexRun(
   if (!workspaceAuthority.authoritativeRef) {
     throw new Error("Cannot establish a governed workspace from a detached source without an explicit authority ref.");
   }
+  // Legacy launch lacks signed local concurrency bounds; remain exclusive.
+  const releaseExecution = await acquireExecutionLock(projectConfig("gacm").proofRoot,runId);
+  let childStarted=false;
+  try {
   const workspace = await reconcileExecutionWorkspace(workspaceAuthority, gitAtRoot);
   await mkdir(proofDir, { recursive: true });
   const pre: RepoStatus = {
@@ -922,6 +927,7 @@ export async function startCodexRun(
     stdio: ["pipe", "pipe", "pipe"]
   });
 
+  childStarted=true;
   const launchError = await new Promise<Error | null>((resolve) => {
     const onSpawn = () => {
       child.off("error", onError);
@@ -936,6 +942,7 @@ export async function startCodexRun(
   });
 
   if (launchError) {
+    childStarted=false;
     stderrStream.write(`\nPROCESS ERROR: ${String(launchError)}\n`);
     stdoutStream.end();
     stderrStream.end();
@@ -954,6 +961,10 @@ export async function startCodexRun(
   child.stderr?.pipe(stderrStream);
 
   let terminalHandled = false;
+  let terminalPersisted=false;
+  let childClosed=false;
+  let abortedBeforePrompt=false;
+  child.once("close",()=>{childClosed=true;if(abortedBeforePrompt)void releaseExecution();});
 
   // S2: JSONL telemetry is evidence, not proof of successful code or tests.
   // Apply the rolling progress gate to PRYSM only; other project launch paths stay unchanged.
@@ -1018,6 +1029,8 @@ export async function startCodexRun(
     activeProcesses.delete(runId);
     stdoutStream.end();
     stderrStream.end();
+    terminalPersisted=true;
+    if(childClosed)await releaseExecution();
   });
 
   // Codex waits on stdin. Do not release the task before SQLite commits.
@@ -1026,6 +1039,7 @@ export async function startCodexRun(
   } catch (error) {
     // Prevent the forced termination close event from publishing a second, misleading terminal status.
     terminalHandled = true;
+    abortedBeforePrompt=true;
     let stopped = !child.pid;
     try {
       if (child.pid) {
@@ -1044,6 +1058,7 @@ export async function startCodexRun(
     activeProcesses.delete(runId);
     stdoutStream.end();
     stderrStream.end();
+    if (childClosed || !child.pid) {childStarted=false;}
     if (!stopped) {
       throw new Error(`CRITICAL HOLD: status persistence failed and PID ${child.pid} termination is unverified: ${String(error)}`);
     }
@@ -1051,7 +1066,7 @@ export async function startCodexRun(
   }
 
   child.on("close", async (code) => {
-    if (terminalHandled) return;
+    if (terminalHandled) {if(terminalPersisted)await releaseExecution();return;}
     terminalHandled = true;
     if (watchdog) clearInterval(watchdog);
     stdoutStream.end();
@@ -1154,10 +1169,14 @@ export async function startCodexRun(
     if (activeRunId === runId) activeRunId = null;
     activeProcesses.delete(runId);
     cancelledRuns.delete(runId);
+    terminalPersisted=true;
+    await releaseExecution();
   });
 
   // The child now has durable status and terminal listeners.
   if (!child.stdin || child.stdin.destroyed || child.exitCode !== null) {
+    // If no prompt was delivered, confirmed process closure can release the lease.
+    if(childClosed){await releaseExecution();}else{abortedBeforePrompt=true;}
     child.kill();
     throw new Error("Codex prompt withheld: child stdin unavailable after status persistence.");
   }
@@ -1165,6 +1184,7 @@ export async function startCodexRun(
   child.stdin.end(prompt);
 
   return status;
+  }catch(error){if(!childStarted)await releaseExecution();throw error;}
 }
 
 export async function getCodexStatus(runId: string): Promise<RunStatus> {
