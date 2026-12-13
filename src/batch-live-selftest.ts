@@ -50,7 +50,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  "fs.mkdirSync(path.join(dir,'src'),{recursive:true});"+
  "fs.writeFileSync(path.join(dir,'src',m[1]+'.txt'),m[1]==='T1'&&m[2]==='1'?'FAIL':'PASS');"+
  "if(prompt.includes('signed-fixture-002'))fs.writeFileSync(path.join(dir,'.env'),'UNAUTHORIZED=1');"+
- "fs.writeFileSync(final,'RESULT:\\nPASS\\nBLOCKER:\\nNone\\nNEXT ACTION:\\nIndependent audit.');"+
+ "fs.writeFileSync(final,'RESULT: READY_FOR_INDEPENDENT_VERIFICATION — scoped fixture ready\\nBLOCKER:\\nNone\\nNEXT ACTION:\\nIndependent audit.');"+
  "console.log('SIMULATED CODEX, NO PROVIDER CALL');");
  await writeFile(path.join(proof,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md'),
   '# Canonical Charter read-only source snapshot — batch 04\n'+

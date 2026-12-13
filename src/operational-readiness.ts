@@ -57,8 +57,10 @@ export function parseExecutorVerdict(text: string): ExecutorVerdict {
   // report layout `RESULT:\nPASS`.  Parse only the exact field, so prose
   // mentioning HOLD/PASS cannot change the executor state.
   if((text.match(/^RESULT:/gm)??[]).length!==1)return "UNKNOWN";
-  const match = text.match(/^RESULT:[ \t]*(?:\r?\n[ \t]*)?([A-Z_]+)[ \t]*\r?$/m);
-  if (!match) return "UNKNOWN";
+  // A separated annotation is explanatory only; the exact enumerated field
+  // remains the sole verdict. Ambiguous fields and nonzero exits fail closed.
+  const match = text.match(/^RESULT:[ \t]*(?:\r?\n[ \t]*)?([A-Z_]+)(?:[ \t]+[—–-][ \t]+([^\r\n]+))?[ \t]*\r?$/m);
+  if (!match || (match[2] && /\bRESULT:/i.test(match[2]))) return "UNKNOWN";
   const value = match[1];
   return ["PASS", "READY_FOR_INDEPENDENT_VERIFICATION", "HOLD", "BLOCKED", "FAIL"].includes(value)
     ? value as ExecutorVerdict : "UNKNOWN";

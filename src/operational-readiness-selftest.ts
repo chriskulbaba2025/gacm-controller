@@ -93,6 +93,14 @@ test("structured executor result preserves genuine HOLD and nonzero exit", () =>
   assert.equal(executorBlocked(1, "RESULT: PASS\n"), true);
   assert.equal(executorBlocked(0,"RESULT: PASS\nRESULT: HOLD\n"),true);
   assert.equal(executorBlocked(0,"RESULT: PASS trailing text"),true);
+  assert.equal(parseExecutorVerdict("RESULT: READY_FOR_INDEPENDENT_VERIFICATION — local tests passed; independent gate pending.\nBLOCKER: None"),"READY_FOR_INDEPENDENT_VERIFICATION");
+  assert.equal(executorBlocked(0,"RESULT: READY_FOR_INDEPENDENT_VERIFICATION — local tests passed"),false);
+  assert.equal(executorBlocked(1,"RESULT: READY_FOR_INDEPENDENT_VERIFICATION — local tests passed"),true);
+  assert.equal(executorBlocked(0,"RESULT: HOLD — approval missing"),true);
+  assert.equal(executorBlocked(0,"RESULT: FAIL - checks failed"),true);
+  assert.equal(executorBlocked(0,"RESULT: UNKNOWN — local tests passed"),true);
+  assert.equal(executorBlocked(0,"RESULT: PASS — RESULT: HOLD"),true);
+  assert.equal(executorBlocked(0,"RESULT: PASS — local tests passed\nRESULT: HOLD"),true);
 });
 
 test("successful readiness reaches coordinator COMPLETE with a scoped candidate", async () => {

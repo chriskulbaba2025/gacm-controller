@@ -4,11 +4,11 @@ import path from "node:path";
 import os from "node:os";
 import {mkdir,mkdtemp,writeFile,readFile,rm,realpath} from "node:fs/promises";
 import {execFileSync,spawnSync} from "node:child_process";
-import {generateKeyPairSync,sign} from "node:crypto";
+import {createHash,generateKeyPairSync,sign} from "node:crypto";
 import {canonical,frozenDigest,assertPlan,type BatchPlan} from "./batch-coordinator.js";
 import {PROJECT_ATTACHMENT_V1,ATTACHED_PROJECT_SCOPE,readProjectAttachment,inspectProjectAttachment,
   assertAttachmentBody,assertAttachmentPaths,type ProjectAttachmentBody} from "./project-authority-registry.js";
-import {reconcileExecutionWorkspace} from "./workspace-bootstrap.js";
+import {reconcileExecutionWorkspace,workspaceBindingPath} from "./workspace-bootstrap.js";
 
 test("owner-enrolled projects use signed, current, isolated batch authority without controller edits",async(t)=>{
  const temp=await mkdtemp(path.join(os.tmpdir(),"charter-attach-"));
@@ -47,7 +47,7 @@ test("owner-enrolled projects use signed, current, isolated batch authority with
  try{
   const first=await register("first-app"),second=await register("second-app");
   const {batchProjectConfig,PROJECTS}=await import("./config.js");
-  const {runApprovedBatch,verifyBatchApproval}=await import("./batch-live.js");
+  const {runApprovedBatch,verifyBatchApproval,validateSignedExistingWorkspace,snapshot}=await import("./batch-live.js");
   const {batchProofLocation,loadBoundBatchState}=await import("./batch-proof.js");
   await t.test("two projects registered through real owner CLI, legacy bindings unchanged",()=>{
    assert.equal(batchProjectConfig(first.id).expectedRemote,first.repo);
@@ -99,6 +99,22 @@ test("owner-enrolled projects use signed, current, isolated batch authority with
    assert.equal(git(first.source,["rev-parse","HEAD"]),first.head);
    assert.equal(git(first.source,["status","--porcelain=v1"]),"");
    assert.equal(git(second.source,["status","--porcelain=v1"]),"");
+   const workspacePath=w.binding.workspacePath, executionBranch=w.binding.executionBranch; assert.ok(executionBranch);
+   const adopted=freeze({...structuredClone(plan),existingWorkspace:{workspacePath,executionBranch,
+     bindingSha256:createHash("sha256").update(await readFile(workspaceBindingPath(workspacePath))).digest("hex"),
+     initialCandidateDigest:(await snapshot(workspacePath,first.head)).digest}});
+   const readGit=async(cwd:string,...args:string[])=>args[0]==="ls-remote"?first.head+"\trefs/heads/main":git(cwd,args);
+   git(first.source,["switch","-c","unrelated-local-branch"]);
+   try{
+    await writeFile(path.join(first.source,"README.md"),"# Unrelated source checkout\n");
+    git(first.source,["add","README.md"]);git(first.source,["commit","-m","unrelated branch"]);
+    const unrelated=git(first.source,["rev-parse","HEAD"]);assert.notEqual(unrelated,first.head);
+    assert.equal((await validateSignedExistingWorkspace(adopted,readGit)).executionBranch,w.binding.executionBranch);
+    assert.equal(git(first.source,["rev-parse","HEAD"]),unrelated);
+    await assert.rejects(validateSignedExistingWorkspace(adopted,async(cwd,...args)=>args[0]==="ls-remote"?"f".repeat(40)+"\trefs/heads/main":readGit(cwd,...args)),/SIGNED_WORKSPACE_GIT_IDENTITY_DRIFT/);
+    await assert.rejects(validateSignedExistingWorkspace(adopted,async(cwd,...args)=>cwd===workspacePath&&args[0]==="rev-parse"&&args[1]==="HEAD"?"f".repeat(40):readGit(cwd,...args)),/SIGNED_WORKSPACE_GIT_IDENTITY_DRIFT/);
+    await assert.rejects(validateSignedExistingWorkspace(adopted,async(cwd,...args)=>cwd===workspacePath&&args[0]==="rev-parse"&&args.includes("--git-common-dir")?path.join(root,"foreign.git"):readGit(cwd,...args)),/SIGNED_WORKSPACE_GIT_IDENTITY_DRIFT/);
+   }finally{git(first.source,["switch","main"]);}
   });
   await t.test("attachment is not execution approval; native batch holds before any executor",async()=>{
    const unsigned=await runApprovedBatch(plan);

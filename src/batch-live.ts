@@ -115,7 +115,7 @@ export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,fail
   'Do not reset, stash, commit, push, deploy, publish, use network, use other models, or use agents.',
   ...(p.businessDispatch==='BUSINESS_MCP_V1'?['READ-ONLY PILOT: do not modify any workspace file. Inspect and report only.']:[]),
   'Only the current approved tranche. Independent verification occurs outside Codex.',
-  'Report RESULT, BLOCKER, NEXT ACTION; never self-certify acceptance.'].join('\n');
+  'Report exactly one enumerated RESULT field on its own line (READY_FOR_INDEPENDENT_VERIFICATION, PASS, HOLD, BLOCKED or FAIL), followed by BLOCKER and NEXT ACTION on separate lines. Never self-certify acceptance.'].join('\n');
 }
 function checkContract(c:CheckContract){
  if(c.schema!=='GACM_BATCH_VERIFIER_V1'||!Array.isArray(c.checks)||!c.checks.length)throw Error('INVALID_CHECK_CONTRACT');
@@ -142,7 +142,7 @@ export async function snapshot(root:string,startSha:string){
  return {names,hashes,digest:sha(canonical(hashes))};
 }
 /** Read-only adoption of an existing manual binding; never creates or rewrites a worktree. */
-export async function validateSignedExistingWorkspace(p:BatchPlan):Promise<WorkspaceBinding>{
+export async function validateSignedExistingWorkspace(p:BatchPlan,gitRead:typeof git=git):Promise<WorkspaceBinding>{
  const w=p.existingWorkspace;
  if(!w||!path.isAbsolute(w.workspacePath))throw Error('SIGNED_WORKSPACE_REQUIRED');
  const cfg=batchProjectConfig(p.project,p), workspace=path.resolve(w.workspacePath);
@@ -158,14 +158,16 @@ export async function validateSignedExistingWorkspace(p:BatchPlan):Promise<Works
     !sameRemote(b.expectedRemote,p.repository)||!sameRemote(b.repositoryIdentity,p.repository)||
     b.authoritativeRef!==p.approvedBranch||b.authoritativeSha!==p.startSha||b.executionBranch!==w.executionBranch||
     norm(b.workspacePath)!==norm(workspace)||norm(b.repositoryRoot)!==norm(cfg.root))throw Error('SIGNED_WORKSPACE_BINDING_DRIFT');
+ // Attached plans bind the approved remote ref and shared Git identity, not
+ // whichever unrelated branch is currently checked out at the source root.
  const [top,sourceTop,remote,sourceRemote,branch,head,sourceHead,common,sourceCommon,remoteHead]=await Promise.all([
-  git(workspace,'rev-parse','--show-toplevel'),git(cfg.root,'rev-parse','--show-toplevel'),
-  git(workspace,'remote','get-url','origin'),git(cfg.root,'remote','get-url','origin'),
-  git(workspace,'branch','--show-current'),git(workspace,'rev-parse','HEAD'),git(cfg.root,'rev-parse','HEAD'),
-  git(workspace,'rev-parse','--path-format=absolute','--git-common-dir'),git(cfg.root,'rev-parse','--path-format=absolute','--git-common-dir'),
-  git(cfg.root,'ls-remote','origin','refs/heads/'+p.approvedBranch)]);
+  gitRead(workspace,'rev-parse','--show-toplevel'),gitRead(cfg.root,'rev-parse','--show-toplevel'),
+  gitRead(workspace,'remote','get-url','origin'),gitRead(cfg.root,'remote','get-url','origin'),
+  gitRead(workspace,'branch','--show-current'),gitRead(workspace,'rev-parse','HEAD'),gitRead(cfg.root,'rev-parse','HEAD'),
+  gitRead(workspace,'rev-parse','--path-format=absolute','--git-common-dir'),gitRead(cfg.root,'rev-parse','--path-format=absolute','--git-common-dir'),
+  gitRead(cfg.root,'ls-remote','origin','refs/heads/'+p.approvedBranch)]);
  if(norm(top)!==norm(workspace)||norm(sourceTop)!==norm(cfg.root)||!sameRemote(remote,p.repository)||!sameRemote(sourceRemote,p.repository)||
-    branch!==w.executionBranch||head!==p.startSha||sourceHead!==p.startSha||norm(common)!==norm(sourceCommon)||remoteHead.split(/\s+/)[0]!==p.startSha)
+    branch!==w.executionBranch||head!==p.startSha||(!p.projectAttachmentDigest&&sourceHead!==p.startSha)||norm(common)!==norm(sourceCommon)||remoteHead.split(/\s+/)[0]!==p.startSha)
   throw Error('SIGNED_WORKSPACE_GIT_IDENTITY_DRIFT');
  return b;
 }
