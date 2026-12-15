@@ -181,3 +181,26 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
   Object.assign(process.env,inherited);
  }
 });
+
+
+test('snapshot preserves legitimate embedded-dot path components and rejects traversal aliases',async()=>{
+ const {snapshot,assertSnapshotRelativePath}=await import('./batch-live.js');
+ const root=await mkdtemp(path.join(os.tmpdir(),'gacm-snapshot-path-'));
+ const names=['src/app/[...slug]/page.tsx','src/app/[[...parts]]/page.tsx','src/release..notes.ts'];
+ try{
+  await command(root,'git',['init']);
+  await command(root,'git',['config','user.name','GACM Sandbox']);
+  await command(root,'git',['config','user.email','gacm-fixture@example.invalid']);
+  await writeFile(path.join(root,'baseline.txt'),'base');
+  await command(root,'git',['add','.']);
+  await command(root,'git',['commit','-m','base']);
+  const head=await command(root,'git',['rev-parse','HEAD']);
+  for(const n of names){await mkdir(path.dirname(path.join(root,n)),{recursive:true});await writeFile(path.join(root,n),n);}
+  const a=await snapshot(root,head);
+  assert.deepEqual(a.names,[...names].sort());
+  assert.equal((await snapshot(root,head)).digest,a.digest);
+  for(const n of names)assert.doesNotThrow(()=>assertSnapshotRelativePath(n));
+  for(const n of ['../escape','src/../escape','/absolute','C:/absolute','C:relative','src\\..\\escape','src//file','src/./file','src/.. /escape','.git/config','src/.GIT/config','src/.git./config','src/file:stream','src/trailing.','src/trailing '])
+   assert.throws(()=>assertSnapshotRelativePath(n),/UNSAFE_PATH/,n);
+ }finally{await rm(root,{recursive:true,force:true});}
+});

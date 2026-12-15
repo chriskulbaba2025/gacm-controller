@@ -125,6 +125,13 @@ function checkContract(c:CheckContract){
     !Array.isArray(x.args)||!x.args.length||x.args.some(a=>typeof a!=='string'||!a||a.length>200||/[\r\n]/.test(a))||
     !Number.isSafeInteger(x.timeoutSeconds)||x.timeoutSeconds<1||x.timeoutSeconds>600)throw Error('UNSAFE_CHECK');
 }
+/** Reject unsafe path components, not literal dots within a legitimate filename.
+ * Windows path aliases must not turn an accepted component into a traversal or Git path. */
+export function assertSnapshotRelativePath(n:string):void{
+ if(path.posix.isAbsolute(n)||path.win32.isAbsolute(n)||n.includes('\\')||
+    n.split('/').some(p=>!p||p==='.'||p==='..'||p.toLowerCase()==='.git'||p.includes(':')||/[. ]$/.test(p)))
+  throw Error('UNSAFE_PATH');
+}
 export async function snapshot(root:string,startSha:string){
  if(await git(root,'rev-parse','HEAD')!==startSha)throw Error('HEAD_DRIFT');
  const d=await cmd('git',['-C',root,'diff','--no-ext-diff','--name-only','-z',startSha,'--'],root);
@@ -133,7 +140,7 @@ export async function snapshot(root:string,startSha:string){
  const names=[...new Set([...d.stdout.split('\0'),...u.stdout.split('\0')].filter(Boolean))].sort();
  const hashes:Record<string,string>={};
  for(const n of names){
-  if(n.startsWith('/')||n.includes('..')||n.includes('\\')||n==='.git'||n.startsWith('.git/'))throw Error('UNSAFE_PATH');
+  assertSnapshotRelativePath(n);
   const absolute=path.resolve(root,n);
   if(!absolute.startsWith(path.resolve(root)+path.sep))throw Error('PATH_ESCAPED');
   try{
