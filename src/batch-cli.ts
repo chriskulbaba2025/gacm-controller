@@ -4,7 +4,7 @@ import path from 'node:path';
 import {runApprovedBatch,inspectAttachedBatchProject,runNextScheduledProduct} from './batch-live.js';
 import {type BatchPlan} from './batch-coordinator.js';
 import {batchProjectConfig} from './config.js';
-import {loadBoundBatchState} from './batch-proof.js';
+import {batchProofLocation,buildReliabilityStatus,loadBoundBatchState} from './batch-proof.js';
 import type {SchedulePolicy} from './product-scheduling.js';
 
 async function main(){
@@ -37,7 +37,29 @@ async function main(){
    throw Error('Usage: npm run batch:status -- <prysm|gacm|sandbox> <batch-id>');
   batchProjectConfig(arg1);
   const s=await loadBoundBatchState(arg1,arg2);
-  process.stdout.write(JSON.stringify(s??{batchId:arg2,state:'NOT_FOUND'},null,2)+'\n');
+  if(!s){process.stdout.write(JSON.stringify({batchId:arg2,state:'NOT_FOUND'},null,2)+'\n');return;}
+  const {proofDirectory}=batchProofLocation(arg1,arg2);
+  const plan=JSON.parse(await readFile(path.join(proofDirectory,'frozen-plan.json'),'utf8')) as BatchPlan;
+  const current=plan.tranches[s.trancheIndex]?.id??null;
+  const reason=s.reason??'';
+  const reasonClass=reason.includes('AUTHORITY')?'AUTHORITY':reason.includes('BUDGET')?'BUDGET':
+   reason.includes('UNKNOWN')||reason.includes('UNRESOLVED')?'UNKNOWN':
+   reason.includes('VERIFICATION')||reason.includes('INFRASTRUCTURE')?'INFRASTRUCTURE':
+   s.phase==='FAIL'?'PRODUCT_DEFECT':s.phase==='HOLD'?'HOLD':'NONE';
+  const nextAllowedAction=s.phase==='COMPLETE'||s.phase==='FAIL'?'NONE':
+   reasonClass==='AUTHORITY'?'OWNER_AUTHORIZATION_REQUIRED':
+   reasonClass==='INFRASTRUCTURE'?'RETRY_VERIFICATION':
+   reasonClass==='UNKNOWN'?'HOLD':'REVIEW_STATUS';
+  const projection=buildReliabilityStatus({batchId:s.batchId,
+   originalObjective:plan.originalObjective??plan.tranches[0]?.objective??'',phase:s.phase,
+   totalCheckpoints:plan.tranches.length,acceptedCheckpointIds:s.accepted.map(x=>x.trancheId),
+   currentCheckpointId:current,candidateDigest:s.lastCandidate?.changeDigest??'',executionCount:s.executionCount,
+   maxExecutions:plan.maxExecutions,currentAttempts:current?(s.attempts[current]??0):0,
+   maxAttempts:current?(plan.tranches[s.trancheIndex]?.maxAttempts??0):0,
+   reasonClass,reason,nextAllowedAction,
+   deadline:new Date(new Date(s.startedAt).getTime()+plan.maxDurationSeconds*1000).toISOString(),
+   evidenceRefs:s.accepted.flatMap(x=>x.evidenceRefs)});
+  process.stdout.write(JSON.stringify({...s,...projection},null,2)+'\n');
   return;
  }
  if(verb==='attach-info'){

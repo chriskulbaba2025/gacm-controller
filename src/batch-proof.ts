@@ -3,7 +3,57 @@ import path from 'node:path';
 import {trustedProofRoot} from './trusted-storage.js';
 import {readFile} from 'node:fs/promises';
 import {PROJECTS,batchProjectConfig} from './config.js';
-import {frozenDigest,JsonBatchStateStore,type BatchPlan,type BatchState} from './batch-coordinator.js';
+import {canonical,frozenDigest,JsonBatchStateStore,type BatchPlan,type BatchState} from './batch-coordinator.js';
+
+export type ReliabilityTerminalAcceptanceInput = {
+ objectiveId:string; requiredCriteria:string[]; candidateDigest:string;
+ authorityCurrent:boolean; receiptValid:boolean; issuerRole:string;
+ receiptObjectiveId:string; receiptCandidateDigest:string; criteria:Record<string,string>;
+};
+export function evaluateReliabilityTerminalAcceptance(input:ReliabilityTerminalAcceptanceInput):'PASS'|'HOLD'{
+ if(!input.authorityCurrent||!input.receiptValid||input.issuerRole!=='INDEPENDENT_VERIFIER')return 'HOLD';
+ if(input.objectiveId!==input.receiptObjectiveId||input.candidateDigest!==input.receiptCandidateDigest)return 'HOLD';
+ if(!input.requiredCriteria.length)return 'HOLD';
+ return input.requiredCriteria.every(id=>input.criteria[id]==='PASS')?'PASS':'HOLD';
+}
+export type ReliabilityStatusInput = {
+ batchId:string; originalObjective:string; phase:string; totalCheckpoints:number;
+ acceptedCheckpointIds:string[]; currentCheckpointId:string|null; candidateDigest:string;
+ executionCount:number; maxExecutions:number; currentAttempts:number; maxAttempts:number;
+ reasonClass:string; reason:string; nextAllowedAction:string; deadline:string; evidenceRefs:string[];
+};
+export type ReliabilityStatus = {
+ batchId:string; originalObjective:string; phase:string; totalCheckpoints:number; acceptedCount:number;
+ currentCheckpointId:string|null; candidateDigest:string; executions:number; executionsRemaining:number;
+ attemptsRemaining:number; reasonClass:string; reason:string; nextAllowedAction:string; deadline:string;
+ evidenceRefs:string[];
+};
+export function buildReliabilityStatus(input:ReliabilityStatusInput):ReliabilityStatus{
+ return {batchId:input.batchId,originalObjective:input.originalObjective,phase:input.phase,
+  totalCheckpoints:input.totalCheckpoints,acceptedCount:input.acceptedCheckpointIds.length,
+  currentCheckpointId:input.currentCheckpointId,candidateDigest:input.candidateDigest,
+  executions:input.executionCount,executionsRemaining:input.maxExecutions-input.executionCount,
+  attemptsRemaining:input.maxAttempts-input.currentAttempts,reasonClass:input.reasonClass,
+  reason:input.reason,nextAllowedAction:input.nextAllowedAction,deadline:input.deadline,
+  evidenceRefs:input.evidenceRefs};
+}
+
+export type ReliabilityEvidenceReuseInput = {
+ receiptValid:boolean; authorityCurrent:boolean; dependencyClosureKnown:boolean; affectedByChangedDependency:boolean;
+ priorContract:unknown; currentContract:unknown; priorVerifier:unknown; currentVerifier:unknown;
+ priorEnvironment:unknown; currentEnvironment:unknown; priorInputs:Record<string,string>; currentInputs:Record<string,string>;
+};
+function sortedEntries(inputs:Record<string,string>):string[]{
+ return Object.entries(inputs).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([key,digest])=>JSON.stringify([key,digest]));
+}
+/** Decide reuse only from a complete, validated dependency closure. */
+export function evaluateReliabilityEvidenceReuse(input:ReliabilityEvidenceReuseInput):'REUSE'|'REVERIFY'{
+ if(!input.receiptValid||!input.authorityCurrent||!input.dependencyClosureKnown||input.affectedByChangedDependency)return 'REVERIFY';
+ if(canonical(input.priorContract)!==canonical(input.currentContract)||canonical(input.priorVerifier)!==canonical(input.currentVerifier)||
+    canonical(input.priorEnvironment)!==canonical(input.currentEnvironment))return 'REVERIFY';
+ if(sortedEntries(input.priorInputs).join('\n')!==sortedEntries(input.currentInputs).join('\n'))return 'REVERIFY';
+ return 'REUSE';
+}
 
 export function batchProofLocation(project:string,batchId:string){
  if(!/^[A-Za-z0-9._-]{3,120}$/.test(batchId))

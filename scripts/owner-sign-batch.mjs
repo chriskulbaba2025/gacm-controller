@@ -1,5 +1,8 @@
 import { createHash, generateKeyPairSync, sign, verify, createPublicKey } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 
@@ -12,6 +15,19 @@ function arg(name) {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : null;
 }
+async function validateReadiness(plan) {
+ const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+ if(!root||!path.isAbsolute(root)||!plan.readinessProtocol)throw Error("READINESS_PROTOCOL_REQUIRED");
+ const {validateReadinessReceipt}=await import("../src/operational-readiness.ts");
+ // Reject invalid registered evidence before key access or Git identity discovery.
+ await validateReadinessReceipt(plan,root);
+ const controllerRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
+ const currentSha=execFileSync("git",["-C",controllerRoot,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
+ await validateReadinessReceipt(plan,root,new Date(),currentSha);
+ if(typeof plan.originalObjective!=="string"||!plan.originalObjective.trim()||!Array.isArray(plan.requiredCriteria)||!plan.requiredCriteria.length||
+ plan.requiredCriteria.some(x=>typeof x!=="string"||!x.trim())||new Set(plan.requiredCriteria).size!==plan.requiredCriteria.length)
+ throw Error("READINESS_FROZEN_OBJECTIVE_CRITERIA_REQUIRED");
+}
 const planPath = arg("--plan");
 const approvalPath = arg("--approval");
 const privatePath = arg("--private-key");
@@ -22,6 +38,17 @@ const plan = JSON.parse(readFileSync(planPath, "utf8"));
 const { approval, ...frozen } = plan;
 const digest = createHash("sha256").update(canonical(frozen)).digest("hex");
 if (approval.frozenDigest !== digest) throw new Error(`PLAN_DIGEST_MISMATCH:${digest}`);
+// This is intentionally before any private/public key read, generation, or approval write.
+await validateReadiness(plan);
+const trustedRootValue = process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+const trustedRoot = trustedRootValue ? path.resolve(trustedRootValue) : "";
+const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+if (!trustedRoot || !same(path.dirname(planPath), path.join(trustedRoot, "plans")) ||
+    path.basename(planPath) !== `${plan.batchId}.json` ||
+    !same(approvalPath, path.join(trustedRoot, "approvals", `${approval.authorityRecord}.json`)) ||
+    !same(publicPath, path.join(trustedRoot, "keys", "owner-public.pem")) ||
+    !same(privatePath, path.join(trustedRoot, "keys", "owner-private.pem")))
+  throw new Error("READINESS_IO_PATH_ROLE_INVALID");
 if(process.argv.includes("--standing")){
   if(!plan.standingAuthority||!existsSync(privatePath)||!existsSync(publicPath)||existsSync(approvalPath))
     throw new Error("STANDING_SIGN_PREREQUISITE");

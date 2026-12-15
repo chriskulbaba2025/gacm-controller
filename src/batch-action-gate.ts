@@ -82,4 +82,24 @@ export class ActionGate{
   this.pending.delete(action);this.transitions.push({action,result,evidence});
   if(this.index===this.recipe.steps.length-1)this.state='VERIFICATION';else this.index++;
  }
+ /** A recovery retry reuses the already-authorized verifier step. It cannot
+  * authorize execution, change the recipe, or move the gate backwards. */
+ authorizeVerificationRetry(a:ProposedAction){
+  if(this.state!=='VERIFICATION'||this.currentStep?.step_id===undefined||a.action_kind!=='INDEPENDENT_VERIFY'){
+   this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');
+  }
+  const rule=this.currentStep.allowed_actions.find(r=>r.action_kind===a.action_kind&&r.tools.includes(a.tool)&&
+   r.target_patterns.some(p=>match(p,a.target)));
+  if(!rule||this.pending.has(a.action_id)) {this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');}
+  const c=rule.parameter_constraints,keys=Object.keys(a.parameters);
+  if(keys.some(k=>!c.allowed_keys.includes(k))||c.required_keys.some(k=>!keys.includes(k))){this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');}
+  for(const [k,v] of Object.entries(c.exact||{}))if(!Object.is(a.parameters[k],v)){this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');}
+  return 'ALLOW' as const;
+ }
+ recordVerificationRetry(action:string,result:string,evidence:string[]){
+  if(this.state!=='VERIFICATION'||this.currentStep?.step_id===undefined||!this.currentStep.expected_result_states.includes(result)||!evidence.length){
+   this.state='BLOCKED';throw Error('RECOVERY_ACTION_RESULT_NOT_AUTHORIZED');
+  }
+  this.transitions.push({action,result,evidence});
+ }
 }

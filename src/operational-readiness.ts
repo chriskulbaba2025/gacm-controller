@@ -22,6 +22,113 @@ const comparable=(v:string)=>process.platform==="win32"?path.normalize(v).toLowe
 const samePath=(a:string,b:string)=>comparable(a)===comparable(b);
 const denied=()=>new Error("OPERATIONAL_READINESS_SYMLINK_DENIED");
 
+export type ReadinessPlan = {
+  schema: string; batchId: string; startSha: string; approvedBranch: string;
+  project: string; repository: string; originalObjective?: string; requiredCriteria?: string[]; governanceCommit?: string; continuation?: { schema:string; parentStatePath:string; parentStateSha256:string; priorContinuation?: {statePath:string;stateSha256:string}; verifiedHandoff?:unknown };
+  model: string; reasoningEffort: string; maxExecutions: number;
+  maxDurationSeconds: number; maxProviderSpendUsd: number;
+  permitsProductionMutation: false; permitsPushMergeDeployPublish: false; permitsSubagents: false;
+  tranches: Array<{id:string; verificationContractDigest:string; executionRecipeDigest:string; maxAttempts:number; allowedPaths:string[]; forbiddenPaths:string[]}>;
+  approval: { authorityRecord:string; approverId:string; frozenDigest:string };
+  existingWorkspace?: {workspacePath:string; executionBranch:string; bindingSha256:string; initialCandidateDigest:string};
+  readinessProtocol?: {schema:string; policyDigest:string; receiptPath:string; policyPath:string; minimumIndependentScore:number};
+};
+
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value !== null && typeof value === "object") return `{${Object.entries(value as Record<string, unknown>).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>`${JSON.stringify(k)}:${stable(v)}`).join(",")}}`;
+  return JSON.stringify(value);
+}
+
+export function readinessPlanDigest(plan: ReadinessPlan): string {
+  const { approval: _approval, ...frozen } = plan;
+  return sha256(stable(frozen));
+}
+
+async function exactPhysicalFile(file: string): Promise<Buffer> {
+  const info = await lstat(file);
+  if (!info.isFile() || info.isSymbolicLink() || !samePath(await realpath(file), file) || !samePath(await physicalReadinessPath(file),file)) throw denied();
+  return readFile(file);
+}
+
+function under(root: string, file: string): boolean {
+  const r = comparable(root), f = comparable(file);
+  return f.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+}
+
+/** Exact registered admission, shared by the native owner signer and runtime. */
+const requiredReadinessGates = [
+ "exact source authority","immutable independent verifier","no privileged candidate regression",
+ "adequate real integration acceptance coverage","bounded safe recovery","feasible execution budget",
+ "unchanged authorizations","separate genuine native post-candidate qualification before activation"
+].sort();
+const digestPattern=/^[a-f0-9]{64}$/;
+type ArtifactReference={path:string;sha256:string};
+export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoot: string, now = new Date(), expectedControllerSha?:string): Promise<void> {
+ const protocol=plan.readinessProtocol,root=path.resolve(authorityRoot);
+ if(plan.schema!=="GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1"||!/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId)||plan.approval.frozenDigest!==readinessPlanDigest(plan))throw Error("READINESS_PLAN_IDENTITY_INVALID");
+ if(!protocol||protocol.schema!=="GACM_DESIGN_READINESS_PROTOCOL_V1"||!digestPattern.test(protocol.policyDigest)||!Number.isSafeInteger(protocol.minimumIndependentScore)||protocol.minimumIndependentScore<97||protocol.minimumIndependentScore>100)throw Error("READINESS_PROTOCOL_REQUIRED");
+ const receipt=path.resolve(root,protocol.receiptPath),policy=path.resolve(root,protocol.policyPath),registeredPlan=path.join(root,"plans",plan.batchId+".json");
+ if(!path.isAbsolute(authorityRoot)||!under(root,policy)||!samePath(receipt,path.join(root,"plans",plan.batchId+".readiness.json"))||!samePath(await physicalReadinessPath(root),root))throw Error("READINESS_PATH_INVALID");
+ const [receiptBytes,policyBytes,planBytes]=await Promise.all([exactPhysicalFile(receipt),exactPhysicalFile(policy),exactPhysicalFile(registeredPlan)]);
+ const r=JSON.parse(receiptBytes.toString("utf8")),rule=JSON.parse(policyBytes.toString("utf8"));
+ const created=Date.parse(r.createdAt),expires=Date.parse(r.expiresAt),at=now.getTime();
+ if(stable(JSON.parse(planBytes.toString("utf8")))!==stable(plan)||rule.schema!==protocol.schema||sha256(policyBytes)!==protocol.policyDigest||
+ r.schema!=="GACM_DESIGN_READINESS_RECEIPT_V1"||r.batchId!==plan.batchId||r.planDigest!==plan.approval.frozenDigest||r.policyDigest!==protocol.policyDigest||
+ r.verdict!=="PASS"||!Number.isSafeInteger(r.score)||r.score<protocol.minimumIndependentScore||r.score>100||r.issuer!=="OWNER_TRUSTED_PREPARATION"||
+ !Array.isArray(r.hardGates)||r.hardGates.some((g:any)=>!g||typeof g.name!=="string"||g.status!=="PASS")||
+ stable(r.hardGates.map((g:any)=>g.name).sort())!==stable(requiredReadinessGates)||
+ ![created,expires,at].every(Number.isFinite)||created>at||expires<=at||expires<=created||expires-created>86400000||
+ r.startSha!==plan.startSha||r.approvedBranch!==plan.approvedBranch||!/^[a-f0-9]{40}$/.test(r.controllerSha)||
+ (expectedControllerSha!==undefined&&r.controllerSha!==expectedControllerSha)||
+ (plan.governanceCommit!==undefined&&r.governanceCommit!==plan.governanceCommit)||
+ (plan.existingWorkspace&&(r.initialCandidateDigest!==plan.existingWorkspace.initialCandidateDigest||r.workspaceBindingSha256!==plan.existingWorkspace.bindingSha256))||
+ ![r.artifactManifestSha256,r.reviewResultSha256,r.reviewReceiptSha256,r.qualificationReceiptSha256].every(x=>typeof x==="string"&&digestPattern.test(x)))
+ throw Error("READINESS_RECEIPT_INVALID");
+ // A continuation shares policy bytes, never the original batch's manifest.
+ if(plan.continuation&&plan.continuation.schema!=="GACM_HELD_BATCH_CONTINUATION_V1")throw Error("READINESS_CONTINUATION_IDENTITY_INVALID");
+ const manifest=plan.continuation?path.join(root,"contracts",plan.batchId+"-CONTINUATION","REGISTERED-ARTIFACTS.json"):path.join(path.dirname(policy),"REGISTERED-ARTIFACTS.json");
+ const manifestBytes=await exactPhysicalFile(manifest);
+ if(sha256(manifestBytes)!==r.artifactManifestSha256)throw Error("READINESS_ARTIFACT_MANIFEST_DRIFT");
+ const m=JSON.parse(manifestBytes.toString("utf8"));
+ if(m.schema!=="GACM_REGISTERED_READINESS_ARTIFACTS_V1"||m.batchId!==plan.batchId||m.planDigest!==plan.approval.frozenDigest||!Array.isArray(m.files)||!m.files.length)throw Error("READINESS_ARTIFACT_MANIFEST_IDENTITY");
+ const files=new Map<string,{sha256:string;bytes:Buffer}>();
+ async function readReference(ref:ArtifactReference){
+  if(!ref||typeof ref.path!=="string"||!path.isAbsolute(ref.path)||!under(root,path.resolve(ref.path))||!digestPattern.test(ref.sha256))throw Error("READINESS_ARTIFACT_PATH_DENIED");
+  const f=path.resolve(ref.path),k=comparable(f);if(files.has(k))throw Error("READINESS_ARTIFACT_DUPLICATE");
+  const bytes=await exactPhysicalFile(f);if(sha256(bytes)!==ref.sha256)throw Error("READINESS_ARTIFACT_HASH_DRIFT");
+  files.set(k,{sha256:ref.sha256,bytes});
+ }
+ for(const ref of m.files)await readReference(ref);
+ if(m.retainedWrapper)await readReference(m.retainedWrapper);
+ if(m.parentState)await readReference(m.parentState);
+ if(m.parentStates){if(!Array.isArray(m.parentStates))throw Error("READINESS_PARENT_STATE_INVALID");for(const ref of m.parentStates)await readReference(ref);}
+ const get=(f:string)=>{const x=files.get(comparable(path.resolve(f)));if(!x)throw Error("READINESS_REGISTERED_ARTIFACT_MISSING");return x;};
+ if(get(registeredPlan).sha256!==sha256(planBytes))throw Error("READINESS_REGISTERED_PLAN_DRIFT");
+ for(const tranche of plan.tranches){
+  if(!/^[A-Za-z0-9._-]{1,120}$/.test(tranche.id))throw Error("READINESS_TRANCHE_IDENTITY_INVALID");
+  for(const [folder,want] of [["contracts",tranche.verificationContractDigest],["recipes",tranche.executionRecipeDigest]]){
+   const x=get(path.join(root,folder,tranche.id+".json"));
+   if(sha256(stable(JSON.parse(x.bytes.toString("utf8"))))!==want)throw Error("READINESS_FROZEN_ARTIFACT_DIGEST_DRIFT");
+  }
+ }
+ if(plan.continuation){
+  if(get(plan.continuation.parentStatePath).sha256!==plan.continuation.parentStateSha256)throw Error("READINESS_PARENT_STATE_DRIFT");
+  const previous=plan.continuation.priorContinuation;if(previous&&get(previous.statePath).sha256!==previous.stateSha256)throw Error("READINESS_PARENT_STATE_DRIFT");
+  if(plan.continuation.verifiedHandoff!==undefined&&stable(m.verifiedHandoff)!==stable(plan.continuation.verifiedHandoff))throw Error("READINESS_HANDOFF_DRIFT");
+  if(!m.retainedWrapper)throw Error("READINESS_WRAPPER_MISSING");
+ }
+ const byHash=(h:string)=>{const matches=[...files.values()].filter(x=>x.sha256===h);if(matches.length!==1)throw Error("READINESS_REFERENCED_EVIDENCE_MISSING");return JSON.parse(matches[0].bytes.toString("utf8"));};
+ const review=byHash(r.reviewResultSha256),reviewReceipt=byHash(r.reviewReceiptSha256),qualification=byHash(r.qualificationReceiptSha256);
+ if(review.planDigest!==r.planDigest||review.reviewerRole!=="INDEPENDENT_READ_ONLY_REVIEWER"||review.scope!=="DESIGN_READINESS_ONLY"||
+ review.noDevelopmentDispatch!==true||review.verdict!=="PASS"||review.score!==r.score||stable(review.hardGates)!==stable(r.hardGates)||
+ !Array.isArray(review.findings)||review.findings.some((x:any)=>x.severity==="CRITICAL"||x.severity==="HIGH")||
+ reviewReceipt.validation!=="PASS"||reviewReceipt.status?.code!==0||reviewReceipt.planDigest!==r.planDigest||
+ reviewReceipt.model!==plan.model||reviewReceipt.effort!==plan.reasoningEffort||reviewReceipt.reviewResultHash!==r.reviewResultSha256||
+ reviewReceipt.reviewScore!==r.score||reviewReceipt.reviewVerdict!=="PASS"||reviewReceipt.developmentDispatched!==false||qualification.status!=="PASS")
+ throw Error("READINESS_INDEPENDENT_EVIDENCE_INVALID");
+}
+
 /** Resolve only physical path components. Windows 8.3 names are aliases, not links.
  * A changed spelling must stay in the same physical parent and identify the same
  * file on the same volume. Never accept a junction or symlink at any depth. */
@@ -68,6 +175,28 @@ export function parseExecutorVerdict(text: string): ExecutorVerdict {
 
 export function executorBlocked(exitCode: number, finalText: string): boolean {
   return exitCode !== 0 || ["HOLD", "BLOCKED", "FAIL", "UNKNOWN"].includes(parseExecutorVerdict(finalText));
+}
+
+export type ReliabilityAdmissionInput = {
+  repositoryMatches: boolean; workspaceMatches: boolean; authorityCurrent: boolean; signatureValid: boolean;
+  paths: Array<{ role: string; exists: boolean; physical: boolean; authorized: boolean }>;
+  checks: Array<{ executableAvailable: boolean; argsValid: boolean; cwdValid: boolean; inputPresent: boolean; required: boolean; applicable: boolean }>;
+  permissionsVerified: boolean; dependenciesVerified: boolean;
+  availableSeconds: number; requiredSeconds: number;
+};
+
+/** Apply the frozen pre-dispatch admission order without inspecting or mutating candidate state. */
+export function evaluateReliabilityAdmission(input: ReliabilityAdmissionInput):
+  "IDENTITY_OR_AUTHORITY" | "PATH" | "COMMAND" | "GATE" | "PERMISSION" | "DEPENDENCY" | "BUDGET" | "READY" {
+  if (!input.repositoryMatches || !input.workspaceMatches || !input.authorityCurrent || !input.signatureValid)
+    return "IDENTITY_OR_AUTHORITY";
+  if (input.paths.some(p => !p.physical || !p.authorized || (p.role === "INPUT" && !p.exists))) return "PATH";
+  if (input.checks.some(c => !c.executableAvailable || !c.argsValid || !c.cwdValid || !c.inputPresent)) return "COMMAND";
+  if (input.checks.some(c => c.required !== c.applicable)) return "GATE";
+  if (!input.permissionsVerified) return "PERMISSION";
+  if (!input.dependenciesVerified) return "DEPENDENCY";
+  if (input.availableSeconds < input.requiredSeconds) return "BUDGET";
+  return "READY";
 }
 
 async function assertWritable(root: string): Promise<void> {

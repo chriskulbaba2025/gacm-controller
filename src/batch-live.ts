@@ -1,26 +1,27 @@
 /** GACM opt-in live adapters. Requires signed human approval, verified subscription and exact test contracts. */
 import {createHash,createPublicKey,verify as verifySig} from 'node:crypto';
 import {spawn} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {mkdir,lstat,readFile,stat,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type BatchPlan,type BatchState,
   type ExecutionMode,
   type Candidate,type FrozenTranche,type ExecutionReceipt,type VerificationReceipt} from './batch-coordinator.js';
 import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,executionBusy} from './execution-lock.js';
-import {verifierFailureDetail} from './verifier-diagnostics.js';
+import {verifierFailureDetail,classifyVerifierFailure,type VerifierFailureClass} from './verifier-diagnostics.js';
 import {allowed,scopeChanges,scopeHandoff,verifyChecklistDestinations,normalizeChecklist} from './batch-scope-policy.js';
 import {ActionGate,recipeDigest,validateRecipe,type Recipe} from './batch-action-gate.js';
 import {CODEX_CLI_JS,batchProjectConfig,projectConfig} from './config.js';
 import {attachedBatchStorage,inspectProjectAttachment} from './project-authority-registry.js';
 import {canonicalWorkspacePath,reconcileExecutionWorkspace,workspaceBindingPath,type WorkspaceBinding} from './workspace-bootstrap.js';
 import {assertAuthorizedExpenditure,writeExpenditureReceipt} from './execution-budget.js';
-import {batchProofLocation,loadBoundBatchState} from './batch-proof.js';
+import {batchProofLocation,loadBoundBatchState,evaluateReliabilityEvidenceReuse} from './batch-proof.js';
 import {executeNextProductPlan,type SchedulePolicy} from './product-scheduling.js';
 import {configuredBusinessTransport,consumeBusinessTicket} from './business-dispatch.js';
 import {frozenDigest,assertPlan} from './batch-coordinator.js';
 import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
 import {assertTrustedStandingStorage} from './trusted-storage.js';
-import {assertOperationalReadiness,executorBlocked} from './operational-readiness.js';
+import {assertOperationalReadiness,executorBlocked,validateReadinessReceipt} from './operational-readiness.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
@@ -185,19 +186,24 @@ export async function readIndependentFailure(proof:string,p:BatchPlan,t:FrozenTr
  const runId=p.batchId+'-'+t.id+'-'+attempt;
  const file=path.join(proof,runId+'-independent-failure.json');
  const record=JSON.parse(await readFile(file,'utf8'));
+ const familyParts=typeof record.family==='string'?record.family.split(':'):[];
+ const failureClass=familyParts.length===2?familyParts[0]:undefined;
+ const checkId=familyParts.length===2?familyParts[1]:typeof record.family==='string'?record.family:undefined;
+ const typedFamily=familyParts.length===2&&
+  (failureClass==='PRODUCT_DEFECT'||failureClass==='VERIFIER_DEFECT'||failureClass==='UNKNOWN_EVIDENCE');
  if(!prior||record.schema!=='GACM_INDEPENDENT_FAILURE_V1'||record.batchId!==p.batchId||record.trancheId!==t.id||
     record.runId!==runId||record.candidateDigest!==prior.changeDigest||record.contractDigest!==t.verificationContractDigest||
-    typeof record.family!=='string'||!safeId.test(record.family)||typeof record.reason!=='string'||record.reason.length>12500||
+    typeof record.family!=='string'||(!safeId.test(record.family)&&!typedFamily)||!checkId||!safeId.test(checkId)||typeof record.reason!=='string'||record.reason.length>12500||
     !Array.isArray(record.evidenceRefs)||record.evidenceRefs.length===0)throw Error('INDEPENDENT_FAILURE_EVIDENCE_IDENTITY_DRIFT');
  const ref=record.evidenceRefs.at(-1);
- if(typeof ref!=='string'||path.dirname(ref)!==proof||!path.basename(ref).startsWith('verify-'+t.id+'-'+record.family+'-')||!ref.endsWith('.json'))
+ if(typeof ref!=='string'||path.dirname(ref)!==proof||!path.basename(ref).startsWith('verify-'+t.id+'-'+checkId+'-')||!ref.endsWith('.json'))
   throw Error('INDEPENDENT_FAILURE_RECEIPT_PATH_DRIFT');
  const s=await lstat(ref);if(!s.isFile()||s.isSymbolicLink())throw Error('INDEPENDENT_FAILURE_RECEIPT_TYPE_DRIFT');
  const failed=JSON.parse(await readFile(ref,'utf8'));
- if(failed.check?.id!==record.family||failed.candidate!==prior.changeDigest||failed.after!==prior.changeDigest||
+ if(failed.check?.id!==checkId||failed.candidate!==prior.changeDigest||failed.after!==prior.changeDigest||
     !Number.isSafeInteger(failed.code)||failed.code<=0||failed.termination||typeof failed.stdout!=='string'||typeof failed.stderr!=='string')
   throw Error('INDEPENDENT_FAILURE_RECEIPT_IDENTITY_DRIFT');
- const reason=record.family+': expected exit code 0; actual exit code '+failed.code+'; '+verifierFailureDetail(failed.stdout,failed.stderr,ref);
+ const reason=checkId+': expected exit code 0; actual exit code '+failed.code+'; '+verifierFailureDetail(failed.stdout,failed.stderr,ref);
  if(reason!==record.reason)throw Error('INDEPENDENT_FAILURE_RECEIPT_CONTENT_DRIFT');
  return reason;
 }
@@ -251,6 +257,13 @@ class LiveAdapters implements BatchAdapters{
   const authority=await readCanonicalAuthority(this.authorityPath);
   if(this.authority&&this.authority.digest!==authority.digest)throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_DRIFT');
   this.authority=authority;
+  if ((p as BatchPlan & {readinessProtocol?: unknown}).readinessProtocol) {
+    const trustedRoot=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+    if (!trustedRoot) throw Error('READINESS_TRUSTED_ROOT_REQUIRED');
+    const controllerRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+    const controllerSha=await git(controllerRoot,'rev-parse','HEAD');
+    await validateReadinessReceipt(p as never,trustedRoot,s.executionCount===0?new Date():new Date(s.startedAt),controllerSha);
+  }
   if(p.standingAuthority){
    this.standingStartedAt=s.startedAt;
    if(authority.commit!==p.standingAuthority.governanceCommit||authority.digest!==p.standingAuthority.governanceDigest)
@@ -313,7 +326,10 @@ class LiveAdapters implements BatchAdapters{
    const auth=await cmd(process.execPath,[CODEX_CLI_JS,'login','status'],this.worktree,30000);
   if(auth.termination||auth.code||!/Logged in using ChatGPT/i.test(auth.stdout+'\n'+auth.stderr))throw Error('SUBSCRIPTION_AUTH_NOT_VERIFIED');
   const executables=new Set<Check['executable']>();
-  for(const t of p.tranches){const contract=await this.contract(t);await this.loadRecipe(t);for(const c of contract.checks)executables.add(c.executable);}
+  const criterionCounts=new Map<string,number>();
+  const addCriterion=(id:string)=>criterionCounts.set(id,(criterionCounts.get(id)??0)+1);
+  for(const t of p.tranches){const contract=await this.contract(t);await this.loadRecipe(t);addCriterion(t.id);for(const c of contract.checks){executables.add(c.executable);addCriterion(c.id);}}
+  if(p.requiredCriteria?.some(id=>criterionCounts.get(id)!==1))throw Error('FROZEN_CRITERION_UNMAPPED_OR_AMBIGUOUS');
   for(const executable of executables){
     const exe=process.platform==='win32'&&executable==='npm'?process.execPath:executable;
     const args=process.platform==='win32'&&executable==='npm'?[await resolveNpmCliOnWindows(),'--version']:['--version'];
@@ -369,9 +385,13 @@ class LiveAdapters implements BatchAdapters{
    }
    gate.recordResult(action,'EXECUTED',[path.join(this.proof,runId+'-codex.log')]);
   }
-  return {runId,candidate:{workspaceId:this.worktree,sourceSha:p.startSha,changeDigest:candidate.digest,changedPaths:candidate.names},
-    model:p.model,effort:p.reasoningEffort,status:blocked?'BLOCKED':'EXECUTED',
-    failureReason:blocked?'EXECUTOR_EXIT_OR_HOLD_'+r.code:undefined};
+  const receipt:ExecutionReceipt={runId,candidate:{workspaceId:this.worktree,sourceSha:p.startSha,changeDigest:candidate.digest,changedPaths:candidate.names},
+    model:p.model,effort:p.reasoningEffort,status:blocked?'BLOCKED':'EXECUTED',failureReason:blocked?'EXECUTOR_EXIT_OR_HOLD_'+r.code:undefined};
+  if(!blocked){
+    const log=path.join(this.proof,runId+'-codex.log');
+    receipt.scopeEvidence={attempt,operationId:op,planDigest:frozenDigest(p),recipeDigest:t.executionRecipeDigest,contractDigest:t.verificationContractDigest,before:initial.hashes,logSha256:sha(await readFile(log)),finalSha256:sha(finalText)};
+  }
+  return receipt;
  }
  async verifyCandidateScope(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt){
   const old=this.before.get(r.runId);if(!old)throw Error('MISSING_PRE_EXECUTION_SNAPSHOT');
@@ -380,10 +400,12 @@ class LiveAdapters implements BatchAdapters{
   for(const n of modified)if(!allowed(t,n))
     throw Error('TRANCHE_PATH_ESCAPED:'+n);
  }
- private async checks(t:FrozenTranche){
+  private async checks(t:FrozenTranche,reuse=new Set<string>()){
   const contract=this.contracts.get(t.id)||await this.contract(t);
   const refs:string[]=[];
-  for(const c of contract.checks){
+   for(const c of contract.checks){
+    const reusedRef=[...reuse].find(x=>path.basename(x).startsWith('verify-'+t.id+'-'+c.id+'-'));
+    if(reusedRef){refs.push(reusedRef);continue;}
    await this.assertStandingCurrent(this.plan);
    const before=await snapshot(this.worktree,this.plan.startSha);
    const exe=process.platform==='win32'&&c.executable==='npm'?process.execPath:c.executable;
@@ -394,25 +416,41 @@ class LiveAdapters implements BatchAdapters{
     const r:CommandResult=await cmd(exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining)).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:"SPAWN_ERROR"}));
    const after=await snapshot(this.worktree,this.plan.startSha);
    const ref=path.join(this.proof,'verify-'+t.id+'-'+c.id+'-'+Date.now()+'.json');
-   await writeFile(ref,JSON.stringify({check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,termination:r.termination??null,candidate:before.digest,after:after.digest})+'\n');
+    await writeFile(ref,JSON.stringify({schema:'GACM_RELIABILITY_EVIDENCE_V1',check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,termination:r.termination??null,
+      candidate:before.digest,after:after.digest,contract:t.verificationContractDigest,verifier:sha(canonical(c)),environment:{platform:process.platform,node:process.version,arch:process.arch},
+      dependencyClosure:Object.keys(before.hashes).sort(),inputs:before.hashes,authority:this.authority?.digest??'LOCAL_CONTROLLER'})+'\n');
    refs.push(ref);
-   if(before.digest!==after.digest)return {status:'HOLD' as const,refs,reason:'VERIFIER_MUTATED_CANDIDATE',family:c.id};
-   if(r.termination||r.code<0)return {status:'HOLD' as const,refs,reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+(r.termination??'NO_EXIT_STATUS'),family:c.id};
+   const controls={verifierIdentity:true,contractIdentity:true,authorityCurrent:true,actionAuthorized:true,
+    budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!r.termination,receiptIntegrity:true};
+   const receipt={checkId:c.id,candidate:before.digest,after:after.digest,code:r.code,termination:r.termination??null,
+    stdout:r.stdout,stderr:r.stderr};
+   const classification:VerifierFailureClass=classifyVerifierFailure({exitCode:r.termination?null:r.code,termination:r.termination,
+    candidateBefore:before.digest,candidateAfter:after.digest,receipt,controls});
+   if(classification==='SECURITY_AUTHORITY_FAILURE')return {status:'HOLD' as const,refs,reason:'SECURITY_OR_AUTHORITY_BOUNDARY_FAILURE',family:classification};
+   if(classification==='BUDGET_STOP')return {status:'HOLD' as const,refs,reason:'BUDGET_STOP',family:classification};
+   if(classification==='INFRASTRUCTURE_FAILURE')return {status:'HOLD' as const,refs,reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+(r.termination??'NO_EXIT_STATUS'),family:classification};
+   if(classification==='VERIFIER_DEFECT')return {status:'HOLD' as const,refs,reason:'VERIFIER_DEFECT',family:classification};
+   if(r.code===0&&classification==='UNKNOWN_EVIDENCE')continue;
+   if(classification==='UNKNOWN_EVIDENCE')return {status:'HOLD' as const,refs,reason:'UNKNOWN_VERIFIER_EVIDENCE',family:classification};
    if(r.code)return {status:'FAIL' as const,refs,
     reason:`${c.id}: expected exit code 0; actual exit code ${r.code}; ${verifierFailureDetail(r.stdout,r.stderr,ref)}`,
-    family:c.id};
+    family:`${classification}:${c.id}`};
   }
   return {status:'PASS' as const,refs,reason:'',family:''};
  }
  async verify(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt):Promise<VerificationReceipt>{
   if((await snapshot(this.worktree,p.startSha)).digest!==r.candidate.changeDigest)throw Error('PRE_VERIFICATION_DRIFT');
   const gate=this.gates.get(r.runId);if(!gate)throw Error('ACTION_GATE_MISSING');
-  const step=gate.currentStep.step_id,action=r.runId+'-verifier';
-  gate.authorize({action_id:action,step_id:step,action_kind:'INDEPENDENT_VERIFY',tool:'gacm-local-verifier',
+  const step=gate.currentStep.step_id,action=gate.authorityState==='VERIFICATION'
+   ?r.runId+'-verifier-recovery-'+(gate.transitions.length+1):r.runId+'-verifier';
+  const proposed={action_id:action,step_id:step,action_kind:'INDEPENDENT_VERIFY' as const,tool:'gacm-local-verifier',
    target:p.repository,parameters:{tranche:t.id,contractDigest:t.verificationContractDigest,
-    candidateDigest:r.candidate.changeDigest}});
+    candidateDigest:r.candidate.changeDigest}};
+  if(gate.authorityState==='VERIFICATION')gate.authorizeVerificationRetry(proposed);
+  else gate.authorize(proposed);
   const x=await this.checks(t);
-  gate.recordResult(action,'VERIFIED',x.refs);
+  if(gate.authorityState==='VERIFICATION')gate.recordVerificationRetry(action,'VERIFIED',x.refs);
+  else gate.recordResult(action,'VERIFIED',x.refs);
   await writeFile(path.join(this.proof,r.runId+'-action-authority.json'),
    JSON.stringify({recipeDigest:recipeDigest(gate.recipe),state:gate.authorityState,
     decisions:gate.decisions,transitions:gate.transitions})+'\n');
@@ -423,20 +461,65 @@ class LiveAdapters implements BatchAdapters{
     family:x.family,reason:x.reason,evidenceRefs:x.refs};
    await writeFile(path.join(this.proof,r.runId+'-independent-failure.json'),JSON.stringify(failed)+'\n',{flag:'wx'});
   }
+  const objectiveId=p.originalObjective??p.batchId;
   return {status:x.status,issuerRole:'INDEPENDENT_VERIFIER',runId:r.runId,changeDigest:r.candidate.changeDigest,
-   contractDigest:t.verificationContractDigest,evidenceRefs:x.refs,defectFamily:x.family,reason:x.reason};
+   contractDigest:t.verificationContractDigest,evidenceRefs:x.refs,defectFamily:x.family,reason:x.reason,
+   objectiveId,receiptObjectiveId:objectiveId,receiptCandidateDigest:r.candidate.changeDigest,
+   criteria:x.status==='PASS'?await this.passedCriteria(t):{},authorityCurrent:true,receiptValid:true};
+ }
+ private async passedCriteria(t:FrozenTranche):Promise<Record<string,string>>{
+  const contract=this.contracts.get(t.id)||await this.contract(t);
+  return Object.fromEntries([[t.id,'PASS'],...contract.checks.map(c=>[c.id,'PASS'])]);
+ }
+ async resumeVerification(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt){
+  await this.identity();await this.assertStandingCurrent(p);
+  if(!safeId.test(r.runId)&&!/^[A-Za-z0-9._-]{1,400}$/.test(r.runId))throw Error('RECOVERY_EXECUTION_IDENTITY_INVALID');
+  const exactFile=async(file:string)=>{const st=await lstat(file);if(!st.isFile()||st.isSymbolicLink())throw Error('RECOVERY_EXECUTION_RECEIPT_MISSING');return readFile(file);};
+  const log=path.join(this.proof,r.runId+'-codex.log'),final=path.join(this.proof,r.runId+'-final.txt');
+  const rec=r.scopeEvidence;if(!rec)throw Error('RECOVERY_EXECUTION_RECEIPT_MISSING');
+  const attempt=rec.attempt;
+  if(rec.planDigest!==frozenDigest(p)||
+     rec.recipeDigest!==t.executionRecipeDigest||rec.contractDigest!==t.verificationContractDigest||!Number.isSafeInteger(attempt)||attempt<1||attempt>t.maxAttempts||
+     r.runId!==p.batchId+'-'+t.id+'-'+attempt||rec.operationId!==sha(frozenDigest(p)+':'+t.id+':'+attempt)||
+     !rec.before||typeof rec.before!=='object'||Array.isArray(rec.before)||
+     rec.logSha256!==sha(await exactFile(log))||rec.finalSha256!==sha(await exactFile(final)))throw Error('RECOVERY_EXECUTION_RECEIPT_DRIFT');
+  const recipe=await this.loadRecipe(t),gate=new ActionGate(recipe,t.id),action=r.runId+'-codex';
+  gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,
+   parameters:{tranche:t.id,model:p.model,effort:p.reasoningEffort,attempt}});
+  gate.recordResult(action,'EXECUTED',[log]);this.gates.set(r.runId,gate);this.before.set(r.runId,rec.before);
+  await this.verifyCandidateScope(p,t,r);
+  return this.verify(p,t,r);
  }
  async revalidateAccepted(p:BatchPlan,s:BatchState,c:Candidate){
   if((await snapshot(this.worktree,p.startSha)).digest!==c.changeDigest)throw Error('REVALIDATION_CANDIDATE_DRIFT');
-  const ids=s.accepted.map(x=>x.trancheId),refs:string[]=[];
+  const ids=s.accepted.map(x=>x.trancheId),refs:string[]=[],criteria:Record<string,string>={};
   for(const id of ids){
    const t=p.tranches.find(x=>x.id===id);if(!t)throw Error('ACCEPTED_TRANCHE_NOT_FOUND');
-   const check=await this.checks(t);refs.push(...check.refs);
+    await this.assertStandingCurrent(p);
+    const contract=this.contracts.get(t.id)||await this.contract(t);
+    const current=await snapshot(this.worktree,p.startSha),accepted=s.accepted.find(x=>x.trancheId===id),reusable=new Set<string>();
+    for(const check of contract.checks){
+     const ref=accepted?.evidenceRefs.find(x=>path.basename(x).startsWith('verify-'+t.id+'-'+check.id+'-'));if(!ref)continue;
+     try{
+      const stat=await lstat(ref);if(!stat.isFile()||stat.isSymbolicLink()||path.dirname(ref)!==this.proof)continue;
+      const record=JSON.parse(await readFile(ref,'utf8')) as Record<string,unknown>,inputs=record.inputs as Record<string,string>;
+      const valid=record.schema==='GACM_RELIABILITY_EVIDENCE_V1'&&record.check&&(record.check as Check).id===check.id&&record.code===0&&record.termination===null&&
+       record.candidate===c.changeDigest&&record.after===c.changeDigest&&Array.isArray(record.dependencyClosure)&&
+       JSON.stringify(record.dependencyClosure)===JSON.stringify(Object.keys(inputs).sort())&&typeof record.contract==='string'&&typeof record.verifier==='string'&&
+       record.environment!==undefined&&typeof record.authority==='string'&&record.authority===(this.authority?.digest??'LOCAL_CONTROLLER');
+      if(valid&&evaluateReliabilityEvidenceReuse({receiptValid:true,authorityCurrent:true,dependencyClosureKnown:true,
+       affectedByChangedDependency:canonical(inputs)!==canonical(current.hashes),priorContract:record.contract,currentContract:t.verificationContractDigest,
+       priorVerifier:record.verifier,currentVerifier:sha(canonical(check)),priorEnvironment:record.environment,currentEnvironment:{platform:process.platform,node:process.version,arch:process.arch},
+       priorInputs:inputs,currentInputs:current.hashes})==='REUSE')reusable.add(ref);
+     }catch{ /* invalid receipts fail closed to revalidation */ }
+    }
+    const check=await this.checks(t,reusable);refs.push(...check.refs);
    if(check.status!=='PASS')return {status:check.status,issuerRole:'INDEPENDENT_VERIFIER',
     candidateChangeDigest:c.changeDigest,acceptedTrancheIds:ids,evidenceRefs:refs};
+   Object.assign(criteria,await this.passedCriteria(t));
   }
-  return {status:'PASS' as const,issuerRole:'INDEPENDENT_VERIFIER',candidateChangeDigest:c.changeDigest,
-   acceptedTrancheIds:ids,evidenceRefs:refs};
+  return {status:'PASS' as const,issuerRole:'INDEPENDENT_VERIFIER',
+   candidateChangeDigest:c.changeDigest,acceptedTrancheIds:ids,evidenceRefs:refs,criteria};
  }
   async reconcileExecutionEffect(p:BatchPlan,s:BatchState){
    if(!s.inFlight||p.maxProviderSpendUsd!==0||p.businessDispatch)return 'UNKNOWN' as const;

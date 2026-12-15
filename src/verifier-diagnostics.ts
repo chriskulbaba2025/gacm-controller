@@ -18,3 +18,67 @@ export function verifierFailureDetail(stdout:string,stderr:string,receipt:string
   blocks.length?'Failed TAP records:\n'+blocks.join('\n\n').slice(0,8000):'Verifier stdout:\n'+(fallback(stdout)||'(empty)'),
   summary,'Verifier stderr:\n'+(fallback(stderr)||'(empty)')].filter(Boolean).join('\n').slice(0,12000);
 }
+
+export type VerifierFailureClass =
+ 'PRODUCT_DEFECT'|'VERIFIER_DEFECT'|'INFRASTRUCTURE_FAILURE'|'SECURITY_AUTHORITY_FAILURE'|'BUDGET_STOP'|'UNKNOWN_EVIDENCE';
+
+/**
+ * Classify only from an exact, candidate-bound verifier receipt and explicit
+ * controls. A non-zero exit is a product defect only after the verifier,
+ * contract, authority, budget, dependency and receipt controls are proven.
+ */
+export type VerifierControlEvidence = {
+ exitCode:number|null;
+ termination?:'TIMEOUT'|'SIGNAL'|'SPAWN_ERROR';
+ candidateBefore:string;
+ candidateAfter:string;
+ receipt:{checkId:string;candidate:string;after:string;code:number;termination:null|'TIMEOUT'|'SIGNAL'|'SPAWN_ERROR';stdout:string;stderr:string};
+ controls:{verifierIdentity:boolean;contractIdentity:boolean;authorityCurrent:boolean;actionAuthorized:boolean;
+  budgetAvailable:boolean;dependencyAvailable:boolean;receiptIntegrity:boolean};
+};
+
+export function classifyVerifierFailure(e:VerifierControlEvidence):VerifierFailureClass{
+ if(e.candidateBefore!==e.candidateAfter||!e.controls.actionAuthorized||!e.controls.authorityCurrent)
+  return 'SECURITY_AUTHORITY_FAILURE';
+ if(!e.controls.budgetAvailable)return 'BUDGET_STOP';
+ if(e.termination||e.exitCode===null||!e.controls.dependencyAvailable)return 'INFRASTRUCTURE_FAILURE';
+ if(!e.controls.verifierIdentity||!e.controls.contractIdentity||!e.controls.receiptIntegrity)
+  return 'VERIFIER_DEFECT';
+ const r=e.receipt;
+ if(r.checkId.length===0||r.candidate!==e.candidateBefore||r.after!==e.candidateAfter||r.code!==e.exitCode||
+    r.termination!==null||typeof r.stdout!=='string'||typeof r.stderr!=='string')return 'UNKNOWN_EVIDENCE';
+ return e.exitCode===0?'UNKNOWN_EVIDENCE':'PRODUCT_DEFECT';
+}
+
+export type ReliabilityVerificationClass =
+ 'PASS'|'PRODUCT_DEFECT'|'VERIFIER_DEFECT'|'INFRASTRUCTURE'|'INTERRUPTED'|
+ 'SECURITY_SCOPE'|'AUTHORITY'|'BUDGET'|'UNKNOWN';
+
+export type ReliabilityVerificationEvidence = {
+ exitCode:number;
+ termination:null|'TIMEOUT'|'SPAWN_ERROR'|'INTERRUPTED';
+ positiveControl:'PASS'|'FAIL';
+ negativeControl:'PASS'|'FAIL';
+ candidateUnchanged:boolean;
+ authorityValid:boolean;
+ scopeValid:boolean;
+ budgetAvailable:boolean;
+ receiptValid:boolean;
+ independentFinding:'NONE'|'PRODUCT'|'VERIFIER'|'INFRASTRUCTURE';
+ externalEffect:'NONE'|'UNKNOWN';
+};
+
+export function classifyReliabilityVerification(e:ReliabilityVerificationEvidence):ReliabilityVerificationClass{
+ if(!e.authorityValid)return 'AUTHORITY';
+ if(!e.scopeValid||!e.candidateUnchanged)return 'SECURITY_SCOPE';
+ if(!e.budgetAvailable)return 'BUDGET';
+ if(e.externalEffect==='UNKNOWN'||!e.receiptValid)return 'UNKNOWN';
+ if(e.positiveControl!=='PASS'||e.negativeControl!=='PASS'||e.independentFinding==='VERIFIER')
+  return 'VERIFIER_DEFECT';
+ if(e.termination==='TIMEOUT'||e.termination==='SPAWN_ERROR'||e.independentFinding==='INFRASTRUCTURE')
+  return 'INFRASTRUCTURE';
+ if(e.termination==='INTERRUPTED')return 'INTERRUPTED';
+ if(e.exitCode===0&&e.independentFinding==='NONE')return 'PASS';
+ if(e.exitCode!==0&&e.independentFinding==='PRODUCT')return 'PRODUCT_DEFECT';
+ return 'UNKNOWN';
+}
