@@ -64,7 +64,16 @@ const requiredReadinessGates = [
 ].sort();
 const digestPattern=/^[a-f0-9]{64}$/;
 type ArtifactReference={path:string;sha256:string};
-export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoot: string, now = new Date(), expectedControllerSha?:string): Promise<void> {
+export const LAUNCH_PROBES=["baseline-execution","verifier-positive-control","verifier-negative-control","integration-inputs","preserved-evidence","recovery-contract"] as const;
+export type ExecutableLaunchChecklist={schema:"GACM_EXECUTABLE_LAUNCH_CHECKLIST_V1";verifier:ArtifactReference;timeoutSeconds:number;requiredProbes:string[]};
+export type RegisteredLaunchChecklist={checklist:ExecutableLaunchChecklist;readinessExpiresAt:string;artifactManifestSha256:string};
+export function assertExecutableLaunchChecklist(value:unknown):asserts value is ExecutableLaunchChecklist {
+ const x=value as ExecutableLaunchChecklist;if(!x||Object.keys(x).sort().join(",")!=="requiredProbes,schema,timeoutSeconds,verifier"||x.schema!=="GACM_EXECUTABLE_LAUNCH_CHECKLIST_V1"||!x.verifier||Object.keys(x.verifier).sort().join(",")!=="path,sha256"||typeof x.verifier.path!=="string"||!path.isAbsolute(x.verifier.path)||!/[.]mjs$/i.test(x.verifier.path)||!digestPattern.test(x.verifier.sha256)||!Number.isSafeInteger(x.timeoutSeconds)||x.timeoutSeconds<1||x.timeoutSeconds>600||!Array.isArray(x.requiredProbes)||stable([...x.requiredProbes].sort())!==stable([...LAUNCH_PROBES].sort()))throw Error("EXECUTABLE_LAUNCH_CHECKLIST_REQUIRED");
+}
+export function assertLaunchProbeResult(value:unknown,expected:{planDigest:string;sourceSha:string;candidateDigest:string}):void {
+ const x=value as any;if(!x||Object.keys(x).sort().join(",")!=="candidateDigest,checks,modelDispatched,planDigest,productionMutation,providerCalls,schema,sourceSha,status"||x.schema!=="GACM_LAUNCH_PROBE_RESULT_V1"||x.status!=="PASS"||x.planDigest!==expected.planDigest||x.sourceSha!==expected.sourceSha||x.candidateDigest!==expected.candidateDigest||x.modelDispatched!==false||x.providerCalls!==0||x.productionMutation!==false||!Array.isArray(x.checks)||x.checks.some((c:any)=>!c||Object.keys(c).sort().join(",")!=="evidenceDigest,id,status"||c.status!=="PASS"||!digestPattern.test(c.evidenceDigest))||stable(x.checks.map((c:any)=>c.id).sort())!==stable([...LAUNCH_PROBES].sort()))throw Error("EXECUTABLE_LAUNCH_PROBE_NOT_QUALIFIED");
+}
+export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoot: string, now = new Date(), expectedControllerSha?:string, requireExecutable=false): Promise<RegisteredLaunchChecklist|undefined> {
  const protocol=plan.readinessProtocol,root=path.resolve(authorityRoot);
  if(plan.schema!=="GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1"||!/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId)||plan.approval.frozenDigest!==readinessPlanDigest(plan))throw Error("READINESS_PLAN_IDENTITY_INVALID");
  if(!protocol||protocol.schema!=="GACM_DESIGN_READINESS_PROTOCOL_V1"||!digestPattern.test(protocol.policyDigest)||!Number.isSafeInteger(protocol.minimumIndependentScore)||protocol.minimumIndependentScore<97||protocol.minimumIndependentScore>100)throw Error("READINESS_PROTOCOL_REQUIRED");
@@ -127,6 +136,11 @@ export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoo
  reviewReceipt.model!==plan.model||reviewReceipt.effort!==plan.reasoningEffort||reviewReceipt.reviewResultHash!==r.reviewResultSha256||
  reviewReceipt.reviewScore!==r.score||reviewReceipt.reviewVerdict!=="PASS"||reviewReceipt.developmentDispatched!==false||qualification.status!=="PASS")
  throw Error("READINESS_INDEPENDENT_EVIDENCE_INVALID");
+ if(!requireExecutable)return undefined;
+ const checklist=rule.launchChecklist;assertExecutableLaunchChecklist(checklist);
+ if(!under(path.join(root,"contracts"),path.resolve(checklist.verifier.path))||get(checklist.verifier.path).sha256!==checklist.verifier.sha256)throw Error("LAUNCH_VERIFIER_NOT_REGISTERED");
+ if(plan.existingWorkspace===undefined)throw Error("LAUNCH_EXACT_WORKSPACE_REQUIRED");
+ return {checklist,readinessExpiresAt:r.expiresAt,artifactManifestSha256:r.artifactManifestSha256};
 }
 
 /** Resolve only physical path components. Windows 8.3 names are aliases, not links.

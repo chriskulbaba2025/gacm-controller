@@ -1,8 +1,8 @@
 /** GACM opt-in live adapters. Requires signed human approval, verified subscription and exact test contracts. */
 import {createHash,createPublicKey,verify as verifySig} from 'node:crypto';
 import {spawn} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
-import {mkdir,lstat,readFile,stat,writeFile} from 'node:fs/promises';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {mkdir,mkdtemp,lstat,readFile,stat,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type BatchPlan,type BatchState,
   type ExecutionMode,
@@ -21,15 +21,15 @@ import {configuredBusinessTransport,consumeBusinessTicket} from './business-disp
 import {frozenDigest,assertPlan} from './batch-coordinator.js';
 import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
 import {assertTrustedStandingStorage} from './trusted-storage.js';
-import {assertOperationalReadiness,executorBlocked,validateReadinessReceipt} from './operational-readiness.js';
+import {assertOperationalReadiness,executorBlocked,validateReadinessReceipt,assertLaunchProbeResult,physicalReadinessPath} from './operational-readiness.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
 function eq(a:unknown,b:unknown){return canonical(a)===canonical(b);}
 type CommandResult={code:number;stdout:string;stderr:string;termination?:"TIMEOUT"|"SIGNAL"|"SPAWN_ERROR"};
-async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000){
+async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,env:NodeJS.ProcessEnv=process.env){
  return new Promise<CommandResult>((resolve,reject)=>{
-  const child=spawn(exe,args,{cwd,shell:false,windowsHide:true,env:{...process.env,GIT_TERMINAL_PROMPT:'0',npm_config_offline:'true'}});
+  const child=spawn(exe,args,{cwd,shell:false,windowsHide:true,env:{...env,GIT_TERMINAL_PROMPT:'0',npm_config_offline:'true'}});
   // Codex exec accepts the prompt as an argument, but still keeps its stdin
   // reader open unless the parent closes the pipe.  EOF is required for a
   // bounded non-interactive dispatch; leaving it open turns a valid execution
@@ -297,12 +297,12 @@ class LiveAdapters implements BatchAdapters{
      (!this.plan.existingWorkspace&&this.binding.trancheId!==this.plan.batchId)||canonicalWorkspacePath(this.binding.workspacePath)!==canonicalWorkspacePath(this.worktree))
     throw Error('BATCH_WORKSPACE_DRIFT');
  }
- async preflight(p:BatchPlan,s:BatchState){
+ async preflight(p:BatchPlan,s:BatchState,beforeSignature=false){
    this.batchStartedAt=s.startedAt;
   const authority=await readCanonicalAuthority(this.authorityPath);
   if(this.authority&&this.authority.digest!==authority.digest)throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_DRIFT');
   this.authority=authority;
-  if ((p as BatchPlan & {readinessProtocol?: unknown}).readinessProtocol) {
+  if (p.readinessProtocol && (!p.standingAuthority||beforeSignature)) {
     const trustedRoot=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
     if (!trustedRoot) throw Error('READINESS_TRUSTED_ROOT_REQUIRED');
     const controllerRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -315,7 +315,7 @@ class LiveAdapters implements BatchAdapters{
     throw Error('STANDING_GOVERNANCE_SCOPE_DRIFT');
    const head=await git(projectConfig('gacm').root,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
    if(head.split(/\s+/)[0]!==p.standingAuthority.governanceCommit)throw Error('STANDING_GOVERNANCE_CURRENTNESS_HOLD');
-   await this.assertStandingCurrent(p);
+   if(!beforeSignature)await this.assertStandingCurrent(p);
   }
   const project=p.project;
   const cfg=batchProjectConfig(project,p);
@@ -331,7 +331,7 @@ class LiveAdapters implements BatchAdapters{
     git(cfg.root,'remote','get-url','origin'),git(cfg.root,'ls-remote','origin','refs/heads/'+p.approvedBranch)]);
    if(!sameRemote(remote,p.repository)||remoteHead.split(/\s+/)[0]!==p.startSha)
     throw Error('ATTACHED_REPOSITORY_CURRENTNESS_HOLD');
-   await this.assertStandingCurrent(p);
+   if(!beforeSignature)await this.assertStandingCurrent(p);
   }
   if(p.existingWorkspace){
    this.binding=await validateSignedExistingWorkspace(p);
@@ -373,8 +373,21 @@ class LiveAdapters implements BatchAdapters{
   const executables=new Set<Check['executable']>();
   const criterionCounts=new Map<string,number>();
   const addCriterion=(id:string)=>criterionCounts.set(id,(criterionCounts.get(id)??0)+1);
-  for(const t of p.tranches){const contract=await this.contract(t);await this.loadRecipe(t);addCriterion(t.id);for(const c of contract.checks){executables.add(c.executable);addCriterion(c.id);}}
+  for(const t of p.tranches){const contract=await this.contract(t);const recipe=await this.loadRecipe(t);addCriterion(t.id);for(const c of contract.checks){executables.add(c.executable);addCriterion(c.id);}
+   if(beforeSignature){
+    await verifyChecklistDestinations(this.worktree,t);
+    for(let attempt=1;attempt<=t.maxAttempts;attempt++){
+     const gate=new ActionGate(recipe,t.id),action='launch-dry-run-'+attempt;
+     gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,parameters:{tranche:t.id,model:p.model,effort:p.reasoningEffort,attempt}});
+     gate.recordResult(action,'EXECUTED',['DRY_RUN_NOT_EXECUTION_EVIDENCE']);
+     gate.authorize({action_id:action+'-verify',step_id:gate.currentStep.step_id,action_kind:'INDEPENDENT_VERIFY',tool:'gacm-local-verifier',target:p.repository,parameters:{tranche:t.id,contractDigest:t.verificationContractDigest,candidateDigest:p.existingWorkspace?.initialCandidateDigest??'0'.repeat(64)}});
+     gate.recordResult(action+'-verify','VERIFIED',['DRY_RUN_NOT_VERIFICATION_EVIDENCE']);
+     if(gate.authorityState!=='VERIFICATION')throw Error('LAUNCH_RECIPE_SEQUENCE_INVALID');
+    }
+   }
+  }
   if(p.requiredCriteria?.some(id=>criterionCounts.get(id)!==1))throw Error('FROZEN_CRITERION_UNMAPPED_OR_AMBIGUOUS');
+  if(beforeSignature){const minimum=p.tranches.length*(p.maxSessionDurationSeconds??900)+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
   for(const executable of executables){
     const exe=process.platform==='win32'&&executable==='npm'?process.execPath:executable;
     const args=process.platform==='win32'&&executable==='npm'?[await resolveNpmCliOnWindows(),'--version']:['--version'];
@@ -455,6 +468,14 @@ class LiveAdapters implements BatchAdapters{
     receipt.scopeEvidence={attempt,operationId:op,planDigest:frozenDigest(p),recipeDigest:t.executionRecipeDigest,contractDigest:t.verificationContractDigest,before:initial.hashes,logSha256:sha(await readFile(log)),finalSha256:sha(finalText)};
   }
   return receipt;
+ }
+ async qualifyReadOnlyStanding(p:BatchPlan,s:BatchState){
+  if(!p.standingAuthority||!p.businessDispatch||p.maxProviderSpendUsd!==0||!p.existingWorkspace||p.tranches.some(t=>!t.forbiddenPaths.includes('**')))throw Error('STANDING_LAUNCH_NOT_READ_ONLY');
+  await this.preflight(p,s);
+  const before=await snapshot(this.worktree,p.startSha),refs:string[]=[];
+  for(const t of p.tranches){const r=await this.checks(t);if(r.status!=='PASS')throw Error('STANDING_LAUNCH_BASELINE_HOLD:'+t.id+':'+r.reason);refs.push(...r.refs);}
+  if((await snapshot(this.worktree,p.startSha)).digest!==before.digest)throw Error('STANDING_LAUNCH_CANDIDATE_DRIFT');
+  return {candidate:before.digest,refs};
  }
  async verifyCandidateScope(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt){
   const old=this.before.get(r.runId);if(!old)throw Error('MISSING_PRE_EXECUTION_SNAPSHOT');
@@ -600,6 +621,104 @@ export async function inspectAttachedBatchProject(project:string,branch?:string)
  if(head.split(/\s+/)[0]!==authority.commit)throw Error('ATTACHED_GOVERNANCE_CURRENTNESS_HOLD');
  return {...projectInfo,governanceCommit:authority.commit,governanceDigest:authority.digest};
 }
+
+/** Shared, owner-protected launch admission. This proves the verifier and
+ * runtime baseline are executable; it is not product acceptance or authority. */
+const controllerRoot=()=>path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const launchReceiptPath=(root:string,p:BatchPlan)=>path.join(root,'plans',p.batchId+'.launch-checklist.json');
+async function launchContext(p:BatchPlan,root:string){
+ assertPlan(p);
+ if(!p.originalObjective?.trim()||!p.requiredCriteria?.length||!p.existingWorkspace)throw Error('LAUNCH_FROZEN_OBJECTIVE_CRITERIA_AND_WORKSPACE_REQUIRED');
+ if(!path.isAbsolute(root)||canonicalWorkspacePath(batchProofLocation(p.project,p.batchId).root)!==canonicalWorkspacePath(path.join(root,'proof')))throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
+ const controllerSha=await git(controllerRoot(),'rev-parse','HEAD');
+ if(await git(controllerRoot(),'status','--porcelain'))throw Error('LAUNCH_CONTROLLER_DIRTY');
+ const info=await validateReadinessReceipt(p,root,new Date(),controllerSha,true);
+ if(!info)throw Error('EXECUTABLE_LAUNCH_CHECKLIST_REQUIRED');
+ const cfg=batchProjectConfig(p.project,p);
+ const authorityPath=path.join(root,'authority','CANONICAL-AUTHORITY.md');
+ const authority=await readCanonicalAuthority(authorityPath);
+ const remoteHead=await git(cfg.root,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+ if(remoteHead.split(/\s+/)[0]!==authority.commit||(p.governanceCommit!==undefined&&p.governanceCommit!==authority.commit)||(p.governanceDigest!==undefined&&p.governanceDigest!==authority.digest))throw Error('LAUNCH_GOVERNANCE_CURRENTNESS_HOLD');
+ await validateSignedExistingWorkspace(p);
+ const candidate=await assertSignedWorkspaceBaseline(p,{lastCandidate:null},p.existingWorkspace.workspacePath);
+ return {controllerSha,info,cfg,authorityPath,authorityDigest:authority.digest,candidate};
+}
+async function launchEnvironment(p:BatchPlan){
+ const w=p.existingWorkspace!.workspacePath;
+ const hashIfPresent=async(f:string)=>{try{return sha(await readFile(f));}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}};
+ return {platform:process.platform,node:process.version,arch:process.arch,codexCliSha256:sha(await readFile(CODEX_CLI_JS)),packageSha256:await hashIfPresent(path.join(w,'package.json')),lockfileSha256:await hashIfPresent(path.join(w,'package-lock.json')),installedLockSha256:await hashIfPresent(path.join(w,'node_modules','.package-lock.json'))};
+}
+type LaunchContext=Awaited<ReturnType<typeof launchContext>>;
+async function readLaunchChecklistReceipt(p:BatchPlan,root:string,context:LaunchContext){
+ const file=launchReceiptPath(root,p);
+ if(canonicalWorkspacePath(await physicalReadinessPath(file))!==canonicalWorkspacePath(file))throw Error('LAUNCH_RECEIPT_PATH_DRIFT');
+ const r=JSON.parse(await readFile(file,'utf8')),now=Date.now();
+ if(r.schema!=='GACM_EXECUTABLE_LAUNCH_RECEIPT_V1'||r.status!=='PASS'||r.planDigest!==frozenDigest(p)||r.project!==p.project||r.repository!==p.repository||r.sourceSha!==p.startSha||r.candidateDigest!==context.candidate.digest||r.workspaceBindingSha256!==p.existingWorkspace!.bindingSha256||r.controllerSha!==context.controllerSha||r.authorityDigest!==context.authorityDigest||r.artifactManifestSha256!==context.info.artifactManifestSha256||r.verifierSha256!==context.info.checklist.verifier.sha256||!eq(r.environment,await launchEnvironment(p))||!Number.isFinite(Date.parse(r.createdAt))||Date.parse(r.createdAt)>now||r.expiresAt!==context.info.readinessExpiresAt||Date.parse(r.expiresAt)<=now||r.modelDispatched!==false||r.providerCalls!==0||r.productionMutation!==false)throw Error('LAUNCH_CHECKLIST_RECEIPT_DRIFT');
+ assertLaunchProbeResult(r.probe,{planDigest:frozenDigest(p),sourceSha:p.startSha,candidateDigest:context.candidate.digest});
+ const ref=r.executionEvidence,base=canonicalWorkspacePath(path.join(root,'launch-checks'));
+ if(!ref||typeof ref.path!=='string'||!path.isAbsolute(ref.path)||!canonicalWorkspacePath(ref.path).startsWith(base+path.sep)||path.basename(ref.path)!=='baseline-execution.json'||canonicalWorkspacePath(await physicalReadinessPath(ref.path))!==canonicalWorkspacePath(ref.path))throw Error('LAUNCH_EXECUTION_EVIDENCE_PATH_DENIED');
+ const raw=await readFile(ref.path);if(sha(raw)!==ref.sha256)throw Error('LAUNCH_EXECUTION_EVIDENCE_DRIFT');
+ const execution=JSON.parse(raw.toString('utf8'));
+ if(execution.schema!=='GACM_LAUNCH_PROBE_EXECUTION_V1'||execution.planDigest!==frozenDigest(p)||execution.code!==0||execution.termination!==null||execution.before!==context.candidate.digest||execution.after!==context.candidate.digest||!eq(JSON.parse(execution.stdout.trim()),r.probe))throw Error('LAUNCH_EXECUTION_EVIDENCE_INVALID');
+ return r;
+}
+/** Mandatory at the common native dispatch boundary. */
+export async function assertRegisteredLaunchChecklist(p:BatchPlan,root:string){
+ return readLaunchChecklistReceipt(p,root,await launchContext(p,root));
+}
+/** The existing signer holds this native lease through the owner's confirmation. */
+export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
+ assertPlan(p);
+ const cfg=batchProjectConfig(p.project,p),lockRoot=projectConfig('gacm').proofRoot,resolvedRoot=path.resolve(root);
+ if(!path.isAbsolute(root)||canonicalWorkspacePath(lockRoot)!==canonicalWorkspacePath(path.join(resolvedRoot,'proof')))throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
+ const isolated=!!p.projectAttachmentDigest&&!p.businessDispatch&&!p.standingAuthority&&p.maxProviderSpendUsd===0&&!/^(?:https:\/\/github\.com\/|git@github\.com:)chriskulbaba2025\/(?:gacm-trial|gacm-controller|gacm-qualification-sandbox)(?:\.git)?$/i.test(cfg.expectedRemote);
+ const release=isolated?await acquireProjectExecutionLock(lockRoot,'launch-'+p.batchId,await makeProjectResources(p.project,cfg.expectedRemote,p.batchId,[cfg.root,cfg.executionRoot,await git(cfg.root,'rev-parse','--path-format=absolute','--git-common-dir')])):await acquireExecutionLock(lockRoot,'launch-'+p.batchId);
+ let scratch:string|undefined;
+ try{
+  if(await proofPathExists(batchProofLocation(p.project,p.batchId).proofDirectory))throw Error('EXISTING_BATCH_PROOF_DO_NOT_REPLAY');
+  if(await proofPathExists(path.join(resolvedRoot,'approvals',p.approval.authorityRecord+'.json')))throw Error('EXISTING_OWNER_APPROVAL_DO_NOT_RESIGN');
+  const ctx=await launchContext(p,resolvedRoot),receiptFile=launchReceiptPath(resolvedRoot,p);
+  const scratchBase=path.join(resolvedRoot,'launch-checks');await mkdir(scratchBase,{recursive:true});await physicalReadinessPath(scratchBase);
+  scratch=await mkdtemp(path.join(scratchBase,p.batchId+'-'));
+  const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:p.batchId,frozenDigest:frozenDigest(p),phase:'PENDING',trancheIndex:0,attempts:{},familyAttempts:{},executionCount:0,startedAt:new Date().toISOString(),reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null};
+  const adapter=new LiveAdapters(p,scratch,path.join(resolvedRoot,'contracts'),ctx.authorityPath);
+  await adapter.preflight(p,state,true);
+  // Recheck live environment even when the prior exact baseline probe is reusable.
+  if(await proofPathExists(receiptFile)){await readLaunchChecklistReceipt(p,resolvedRoot,ctx);return {release,recheck:()=>assertRegisteredLaunchChecklist(p,resolvedRoot)};}
+  const spec=ctx.info.checklist,workspace=p.existingWorkspace!.workspacePath,before=await snapshot(workspace,p.startSha),environment=await launchEnvironment(p);
+  if(before.digest!==ctx.candidate.digest||sha(await readFile(spec.verifier.path))!==spec.verifier.sha256)throw Error('LAUNCH_BASELINE_OR_VERIFIER_DRIFT');
+  const probeEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>['PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME'].includes(k.toUpperCase())));
+  const loader=pathToFileURL(path.join(controllerRoot(),'node_modules','tsx','dist','loader.mjs')).href;
+  const result=await cmd(process.execPath,['--import',loader,spec.verifier.path,'--launch-preflight',frozenDigest(p),p.startSha,before.digest],workspace,spec.timeoutSeconds*1000,probeEnv);
+  const after=await snapshot(workspace,p.startSha);
+  const diagnostic={schema:'GACM_LAUNCH_PROBE_EXECUTION_V1',planDigest:frozenDigest(p),code:result.code,termination:result.termination??null,before:before.digest,after:after.digest,stdout:result.stdout,stderr:result.stderr};
+  const executionPath=path.join(scratch,'baseline-execution.json');await writeFile(executionPath,JSON.stringify(diagnostic)+'\n',{flag:'wx'});
+  if(result.code!==0||result.termination||after.digest!==before.digest||sha(await readFile(spec.verifier.path))!==spec.verifier.sha256||!eq(environment,await launchEnvironment(p)))throw Error('LAUNCH_BASELINE_EXECUTION_HOLD');
+  let probe:unknown;try{probe=JSON.parse(result.stdout.trim());}catch{throw Error('LAUNCH_BASELINE_RESULT_INVALID');}
+  assertLaunchProbeResult(probe,{planDigest:frozenDigest(p),sourceSha:p.startSha,candidateDigest:before.digest});
+  const receipt={schema:'GACM_EXECUTABLE_LAUNCH_RECEIPT_V1',status:'PASS',project:p.project,repository:p.repository,planDigest:frozenDigest(p),sourceSha:p.startSha,candidateDigest:before.digest,workspaceBindingSha256:p.existingWorkspace!.bindingSha256,controllerSha:ctx.controllerSha,authorityDigest:ctx.authorityDigest,artifactManifestSha256:ctx.info.artifactManifestSha256,verifierSha256:spec.verifier.sha256,environment,probe,executionEvidence:{path:executionPath,sha256:sha(await readFile(executionPath))},createdAt:new Date().toISOString(),expiresAt:ctx.info.readinessExpiresAt,modelDispatched:false,providerCalls:0,productionMutation:false};
+  await writeFile(receiptFile,JSON.stringify(receipt,null,2)+'\n',{flag:'wx'});
+  await readLaunchChecklistReceipt(p,resolvedRoot,ctx);
+  return {release,recheck:()=>assertRegisteredLaunchChecklist(p,resolvedRoot)};
+ }catch(error){if(scratch)await writeFile(path.join(scratch,'HOLD.json'),JSON.stringify({status:'HOLD',reason:String(error instanceof Error?error.message:error),modelDispatched:false})+'\n',{flag:'wx'}).catch(()=>{});await release();throw error;}
+}
+
+
+/** Existing standing signatures bind a read-only workflow, not the daily id.
+ * Use its already signed independent verifier checks before ticket consumption.
+ * No new grant or product acceptance is created. */
+async function qualifyStandingLaunch(p:BatchPlan,root:string){
+ if(!p.standingAuthority||!p.businessDispatch||p.maxProviderSpendUsd!==0||!p.existingWorkspace||p.tranches.some(t=>!t.forbiddenPaths.includes('**')))throw Error('STANDING_LAUNCH_NOT_READ_ONLY');
+ const base=path.join(root,'launch-checks');await mkdir(base,{recursive:true});await physicalReadinessPath(base);
+ const scratch=await mkdtemp(path.join(base,p.batchId+'-standing-'));
+ const s:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:p.batchId,frozenDigest:frozenDigest(p),phase:'PENDING',trancheIndex:0,attempts:{},familyAttempts:{},executionCount:0,startedAt:new Date().toISOString(),reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null};
+ const adapter=new LiveAdapters(p,scratch,path.join(root,'contracts'),path.join(root,'authority','CANONICAL-AUTHORITY.md'));
+ try{
+  const result=await adapter.qualifyReadOnlyStanding(p,s);
+  await writeFile(path.join(scratch,'standing-launch-checklist.json'),JSON.stringify({schema:'GACM_STANDING_LAUNCH_CHECKLIST_V1',status:'PASS',planDigest:frozenDigest(p),project:p.project,candidateDigest:result.candidate,controllerSha:await git(controllerRoot(),'rev-parse','HEAD'),evidence:await Promise.all(result.refs.map(async f=>({path:f,sha256:sha(await readFile(f))}))),modelDispatched:false,providerCalls:0,productionMutation:false})+'\n',{flag:'wx'});
+ }catch(e){await writeFile(path.join(scratch,'HOLD.json'),JSON.stringify({status:'HOLD',reason:e instanceof Error?e.message:String(e)})+'\n',{flag:'wx'}).catch(()=>{});throw e;}
+}
+
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
 export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean}={}):Promise<BatchState>{
  assertPlan(plan);
@@ -619,6 +738,17 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   await makeProjectResources(plan.project,cfg.expectedRemote,plan.batchId,[cfg.root,cfg.executionRoot,await git(cfg.root,'rev-parse','--path-format=absolute','--git-common-dir')])):
   await acquireExecutionLock(lockRoot,'batch-'+plan.batchId);
  try{
+  // Fresh native dispatch must have executable launch admission before product proof or a ticket is consumed.
+  const prior=await loadBoundBatchState(plan.project,plan.batchId);
+  if(prior&&prior.frozenDigest!==frozenDigest(plan))throw Error('BATCH_IDENTITY_OR_CONTRACT_DRIFT');
+  if(!prior&&await proofPathExists(proof))throw Error('EXISTING_BATCH_PROOF_WITHOUT_STATE_HOLD');
+  const approved=await verifyBatchApproval(plan,frozenDigest(plan),prior?.startedAt);
+  if(approved.status==='PASS'&&(!prior||prior.executionCount===0)){
+   const trustedRoot=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+   if(!trustedRoot)throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
+   if(plan.standingAuthority)await qualifyStandingLaunch(plan,trustedRoot);
+   else await assertRegisteredLaunchChecklist(plan,trustedRoot);
+  }
   if(options.freshOnly){
    if(await proofPathExists(proof))throw Error('SCHEDULER_EXISTING_BATCH_PROOF');
    const digest=frozenDigest(plan),approval=await verifyBatchApproval(plan,digest);

@@ -97,8 +97,7 @@ function createServer(): McpServer {
     "run_codex",
     {
       description:
-        "Start one governed Codex repair/update run in PRYSM, GACM, or Analytics. " +
-        "Uses the fixed configured model, workspace-write sandbox, no shell network, no commit/push/deploy, and a dedicated proof folder.",
+        "Legacy launch entrypoint: new governed launches require the native signed batch checklist. Use run_approved_batch with an exact registered plan. Existing status and cancellation remain available.",
       inputSchema: z.object({
         project: ProjectSchema,
         tranche: z.string().min(1).max(120),

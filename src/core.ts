@@ -767,6 +767,9 @@ export async function startCodexRun(
   prysmAuthorization?: PrysmRunAuthorization,
   testOverrides?: StartCodexRunTestOverrides
 ): Promise<RunStatus> {
+  // Legacy public single-run envelopes cannot carry the mandatory frozen independent launch contract.
+  // Retain only the existing internal inert child/persistence test seam.
+  if (!testOverrides?.spawn || !testOverrides.persistRunStatus) throw new Error("NATIVE_SIGNED_LAUNCH_CHECKLIST_REQUIRED: use run_approved_batch or batch:run");
   assertPrysmBrowserPlanAllowed(project, objective);
   const controllerSource = await getControllerSourceIdentity(project);
   if (activeRunId) {

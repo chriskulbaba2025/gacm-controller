@@ -53,6 +53,9 @@ if (!trustedRoot || !same(path.dirname(planPath), path.join(trustedRoot, "plans"
     !same(publicPath, path.join(trustedRoot, "keys", "owner-public.pem")) ||
     !same(privatePath, path.join(trustedRoot, "keys", "owner-private.pem")))
   throw new Error("READINESS_IO_PATH_ROLE_INVALID");
+const {beginOwnerLaunchChecklist}=await import("../src/batch-live.ts");
+const launch=await beginOwnerLaunchChecklist(plan,trustedRoot);
+try {
 if(process.argv.includes("--standing")){
   if(!plan.standingAuthority||!existsSync(privatePath)||!existsSync(publicPath)||existsSync(approvalPath))
     throw new Error("STANDING_SIGN_PREREQUISITE");
@@ -64,14 +67,14 @@ if(process.argv.includes("--standing")){
   const answer=await confirm.question("Authorize this exact standing workflow until revoked or changed. One invocation per UTC day. Type AUTHORIZE: ");
   confirm.close();
   if(answer.trim()!=="AUTHORIZE")throw new Error("OWNER_AUTHORIZATION_NOT_CONFIRMED");
+  await launch.recheck();
   const payload=Buffer.from(canonical(record));
   const signature=sign(null,payload,readFileSync(privatePath)).toString("base64");
   if(!verify(null,payload,createPublicKey(readFileSync(publicPath)),Buffer.from(signature,"base64")))
     throw new Error("OWNER_KEY_PAIR_MISMATCH");
   writeFileSync(approvalPath,JSON.stringify({...record,signature})+"\n",{flag:"wx"});
   console.log("OWNER_STANDING_APPROVAL_CREATED:"+approvalPath);
-  process.exit(0);
-}
+} else {
 if(plan.standingAuthority!==undefined)throw new Error("STANDING_SIGN_MODE_REQUIRED");
 let privatePem;
 if (existsSync(privatePath)) privatePem = readFileSync(privatePath, "utf8");
@@ -88,7 +91,11 @@ rl.close();
 if (answer.trim() !== "AUTHORIZE") throw new Error("OWNER_AUTHORIZATION_NOT_CONFIRMED");
 if (!expiresAt || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now() + plan.maxDurationSeconds * 1000)
   throw new Error("OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW");
+await launch.recheck();
 const record = { schema: "GACM_SIGNED_BATCH_APPROVAL_V1", status: "APPROVED", batchId: plan.batchId, authorityId: approval.authorityRecord, approverId: approval.approverId, frozenDigest: digest, expiresAt };
 const signature = sign(null, Buffer.from(canonical(record)), privatePem).toString("base64");
 writeFileSync(approvalPath, JSON.stringify({ ...record, signature }) + "\n", { flag: "wx" });
 console.log(`OWNER_BATCH_APPROVAL_CREATED:${approvalPath}`);
+
+}
+} finally { await launch.release(); }
