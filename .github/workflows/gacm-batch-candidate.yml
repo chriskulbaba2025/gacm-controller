@@ -5,6 +5,7 @@ on:
       - activation/charter-business-mcp-20261209
       - activation/standing-workflow-20261209
       - review/charter-v02-integrated-20261211
+      - main
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +28,7 @@ jobs:
       - run: npm run batch:selftest
       - run: npx tsx --test src/standing-approval-selftest.ts src/trusted-storage-selftest.ts
       - run: npm run batch:live:selftest
+      - run: npx tsx --test src/reliability-admission-selftest.ts src/operational-readiness-selftest.ts src/reliability-end-to-end-selftest.ts src/reliability-recovery-selftest.ts src/reliability-verifier-selftest.ts src/reliability-closure-selftest.ts src/reliability-evidence-selftest.ts src/product-scheduling-selftest.ts src/batch-deadline-selftest.ts
       - run: npx tsx --test src/multiproject-handoff-selftest.ts src/batch-repair-handoff-selftest.ts
       - run: npm run batch:status -- sandbox missing-batch
       - run: npm run result:selftest
