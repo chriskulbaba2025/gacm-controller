@@ -628,6 +628,7 @@ const controllerRoot=()=>path.resolve(path.dirname(fileURLToPath(import.meta.url
 const launchReceiptPath=(root:string,p:BatchPlan)=>path.join(root,'plans',p.batchId+'.launch-checklist.json');
 async function launchContext(p:BatchPlan,root:string){
  assertPlan(p);
+ if(p.projectAttachmentDigest){const a=await readCanonicalAuthority(attachedBatchStorage().authority);if(a.commit!==p.governanceCommit||a.digest!==p.governanceDigest)throw Error('ATTACHED_GOVERNANCE_SCOPE_DRIFT');}
  if(!p.originalObjective?.trim()||!p.requiredCriteria?.length||!p.existingWorkspace)throw Error('LAUNCH_FROZEN_OBJECTIVE_CRITERIA_AND_WORKSPACE_REQUIRED');
  if(!path.isAbsolute(root)||canonicalWorkspacePath(batchProofLocation(p.project,p.batchId).root)!==canonicalWorkspacePath(path.join(root,'proof')))throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
  const controllerSha=await git(controllerRoot(),'rev-parse','HEAD');

@@ -17,14 +17,14 @@ async function command(cwd:string,exe:string,args:string[]){
  });
 }
 test('real adapter runs signed 3-tranche local Git batch, failed audit then repair then advance',async()=>{
- const inherited=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(GACM_|PRYSM_GACM_)/i.test(k)));
+ const inherited=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(GACM_|PRYSM_GACM_|GIT_CONFIG_)/i.test(k)));
  for(const key of Object.keys(inherited))delete process.env[key];
  try{
  const root=await mkdtemp(path.join(os.tmpdir(),'gacm-live-'));
  const bare=path.join(root,'bare.git'),source=path.join(root,'source'),proof=path.join(root,'proof'),
-  execRoot=path.join(root,'worktrees'),approvalDir=path.join(root,'approvals'),checks=path.join(root,'checks'),
+  execRoot=path.join(root,'worktrees'),approvalDir=path.join(root,'approvals'),checks=path.join(root,'contracts'),
   recipes=path.join(root,'recipes');
- for(const p of [source,proof,execRoot,approvalDir,checks,recipes])await mkdir(p,{recursive:true});
+ for(const p of [source,proof,execRoot,approvalDir,checks,recipes,path.join(root,'authority'),path.join(root,'keys')])await mkdir(p,{recursive:true});
  await command(root,'git',['init','--bare',bare]);
  await command(source,'git',['init','-b','approved']);
  await command(source,'git',['config','user.email','gacm-fixture@example.invalid']);
@@ -39,6 +39,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await command(source,'git',['remote','add','origin',bare]);
  await command(source,'git',['push','-u','origin','approved']);
  const startSha=await command(source,'git',['rev-parse','HEAD']);
+ await command(bare,'git',['update-ref','refs/heads/main',startSha]);
  const fake=path.join(root,'fake-codex.cjs');
  await writeFile(fake,"const fs=require('node:fs'),path=require('node:path');"+
  "const a=process.argv.slice(2);"+
@@ -56,8 +57,10 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await writeFile(path.join(proof,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md'),
   '# Canonical Charter read-only source snapshot — batch 04\n'+
   'Repository: chriskulbaba2025/gacm-trial\n'+
-  'Commit: '+'a'.repeat(40)+'\n'+
+  'Commit: '+startSha+'\n'+
   'Source: GitHub connector, pinned commit.\n');
+ await writeFile(path.join(root,'authority','CANONICAL-AUTHORITY.md'),await readFile(path.join(proof,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md')));
+ Object.assign(process.env,{GACM_TRUSTED_AUTHORITY_ROOT:root,GACM_AUTONOMOUS_PROOF_ROOT:proof,GACM_CANONICAL_AUTHORITY_FILE:path.join(root,'authority','CANONICAL-AUTHORITY.md'),GIT_CONFIG_COUNT:'1',GIT_CONFIG_KEY_0:'url.'+bare.replaceAll('\\','/')+'.insteadOf',GIT_CONFIG_VALUE_0:'https://github.com/chriskulbaba2025/gacm-trial.git'});
  process.env.PRYSM_GACM_CODEX_CLI_JS=fake;
  process.env.GACM_BATCH_APPROVAL_DIR=approvalDir;
  process.env.GACM_BATCH_CONTRACT_DIR=checks;
@@ -97,10 +100,11 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  }
  const plan={schema:'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1',batchId:'signed-fixture-001',project:'sandbox',
   repository:bare,startSha,approvedBranch:'approved',model:'gpt-5.6-luna',reasoningEffort:'medium',
-  maxExecutions:6,maxDurationSeconds:120,maxProviderSpendUsd:0,
+  maxExecutions:6,maxDurationSeconds:300,maxSessionDurationSeconds:30,maxProviderSpendUsd:0,
   permitsProductionMutation:false,permitsPushMergeDeployPublish:false,permitsSubagents:false,
   tranches,approval:{approverId:'operator',authorityRecord:'batch-approval-fixture',frozenDigest:''}};
- plan.approval.frozenDigest=frozenDigest(plan as any);
+ const {qualifySyntheticLivePlan}=await import('./launch-admission-fixture.js');
+ await qualifySyntheticLivePlan(plan as any,root,source,execRoot);
  const {privateKey,publicKey}=generateKeyPairSync('ed25519');
  process.env.GACM_BATCH_APPROVER_PUBLIC_KEY=publicKey.export({type:'spki',format:'pem'}).toString();
  const record={schema:'GACM_SIGNED_BATCH_APPROVAL_V1',status:'APPROVED',
@@ -146,7 +150,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  const negative=structuredClone(plan);
  negative.batchId='signed-fixture-002';
  negative.approval.authorityRecord='batch-approval-negative';
- negative.approval.frozenDigest=frozenDigest(negative as any);
+ await qualifySyntheticLivePlan(negative as any,root,source,execRoot);
  const badRecord={...record,batchId:negative.batchId,authorityId:negative.approval.authorityRecord,
    frozenDigest:negative.approval.frozenDigest};
  const badSignature=sign(null,Buffer.from(canonical(badRecord)),privateKey).toString('base64');
@@ -160,7 +164,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  const slow=structuredClone(plan);
  slow.batchId='signed-fixture-003';
  slow.approval.authorityRecord='batch-approval-timeout';
- const slowContract={schema:'GACM_BATCH_VERIFIER_V1',checks:[{id:'timeout-T1',executable:'node',args:['-e','setTimeout(()=>{},10000)'],timeoutSeconds:1}]};
+ const slowContract={schema:'GACM_BATCH_VERIFIER_V1',checks:[{id:'timeout-T1',executable:'node',args:['-e',"if(require('fs').existsSync('src/T1.txt'))setTimeout(()=>{},10000);else process.exit(1)"],timeoutSeconds:1}]};
  const slowDigest=sha(canonical(slowContract));
  const slowRecipe=JSON.parse(await readFile(path.join(recipes,'T1.json'),'utf8'));
  slowRecipe.steps[1].allowed_actions[0].parameter_constraints.exact.contractDigest=slowDigest;
@@ -168,7 +172,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await writeFile(path.join(recipes,'T1.json'),JSON.stringify(slowRecipe));
  slow.tranches[0].verificationContractDigest=slowDigest;
  slow.tranches[0].executionRecipeDigest=recipeDigest(slowRecipe);
- slow.approval.frozenDigest=frozenDigest(slow as any);
+ await qualifySyntheticLivePlan(slow as any,root,source,execRoot);
  const slowRecord={...record,batchId:slow.batchId,authorityId:slow.approval.authorityRecord,frozenDigest:slow.approval.frozenDigest};
  await writeFile(path.join(approvalDir,slow.approval.authorityRecord+'.json'),JSON.stringify({...slowRecord,signature:sign(null,Buffer.from(canonical(slowRecord)),privateKey).toString('base64')}));
  const slowState=await runApprovedBatch(slow as any,undefined,{freshOnly:true});
@@ -177,7 +181,7 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  assert.equal(slowState.executionCount,1);assert.deepEqual(slowState.familyAttempts,{});
  assert.equal(slowState.accepted.length,0);
  }finally{
-  for(const key of Object.keys(process.env))if(/^(GACM_|PRYSM_GACM_)/i.test(key))delete process.env[key];
+  for(const key of Object.keys(process.env))if(/^(GACM_|PRYSM_GACM_|GIT_CONFIG_)/i.test(key))delete process.env[key];
   Object.assign(process.env,inherited);
  }
 });

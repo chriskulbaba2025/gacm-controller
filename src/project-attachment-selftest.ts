@@ -139,9 +139,9 @@ test("owner-enrolled projects use signed, current, isolated batch authority with
    assert.equal((await verifyBatchApproval(signed,signed.approval.frozenDigest)).status,"HOLD");
    await writeFile(approvalPath,JSON.stringify({...record,signature:sign(null,body,owner.privateKey).toString("base64")}));
    assert.equal((await verifyBatchApproval(signed,signed.approval.frozenDigest)).status,"PASS");
-   const state=await runApprovedBatch(signed);
-   assert.equal(state.phase,"HOLD",state.reason??"");assert.equal(state.executionCount,0);
-   assert.match(state.reason??"",/ATTACHED_GOVERNANCE_SCOPE_DRIFT/);
+   // The new boundary rejects governance drift before creating any batch proof.
+   await assert.rejects(runApprovedBatch(signed),/ATTACHED_GOVERNANCE_SCOPE_DRIFT/);
+   assert.equal(await loadBoundBatchState(first.id,signed.batchId),null);
   });
   await t.test("tampered, revoked, overlapping and unsafe attachments fail closed",async()=>{
    const file=path.join(projects,first.id+".json"),raw=await readFile(file,"utf8");
