@@ -113,6 +113,23 @@ export function assertTerraCodexIdentity(stderr:string,model:string,effort:strin
   if(values.length!==1||values[0]!==key+': '+expected)throw Error('EXECUTOR_MODEL_IDENTITY_MISMATCH:'+key);
  }
 }
+/** Signed attached local batches already have native authority; the legacy
+ * interactive controller registration is not their workspace resolver.
+ * Reuse the existing core.ts per-child MCP isolation, not a global edit. */
+export function nativeExecutorContextArgs(p:BatchPlan):string[]{
+ return p.projectAttachmentDigest&&p.existingWorkspace&&!p.businessDispatch&&!p.standingAuthority&&p.maxProviderSpendUsd===0
+  ?['-c','mcp_servers.prysm_gacm.enabled=false']:[];
+}
+export function assertNativeExecutorMcpIsolation(raw:string):'DISABLED'|'ABSENT'{
+ let entries:unknown;
+ try{entries=JSON.parse(raw);}catch{throw Error('NATIVE_EXECUTOR_CONTEXT_UNVERIFIED');}
+ if(!Array.isArray(entries)||entries.some(x=>!x||typeof x.name!=='string'||typeof x.enabled!=='boolean')||
+    new Set(entries.map(x=>x.name.toLowerCase())).size!==entries.length)
+  throw Error('NATIVE_EXECUTOR_CONTEXT_UNVERIFIED');
+ const legacy=entries.find(x=>x.name.toLowerCase()==='prysm_gacm');
+ if(legacy?.enabled)throw Error('NATIVE_EXECUTOR_LEGACY_MCP_ENABLED');
+ return legacy?'DISABLED':'ABSENT';
+}
 export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,failure?:string,
   mode?:ExecutionMode,authority?:AuthorityHandoff){
  const effectiveMode=mode??(attempt>1?'INDEPENDENT_CHECK_REPAIR':'INITIAL_BUILD');
@@ -127,7 +144,14 @@ export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,fail
     'Authority source path: '+authority.sourcePath,'Treat this authority as governance context, not as permission to expand scope.']
   :['Verified canonical governance handoff: HOLD','Do not proceed without a verified canonical governance handoff.'];
  return ['GACM frozen batch '+p.batchId+' tranche '+t.id+' attempt '+attempt+'.',
-  ...governance,'Objective: '+t.objective,'Allowed: '+t.allowedPaths.join(', ')+'; forbidden: '+t.forbiddenPaths.join(', '),...scopeHandoff(t),executionMode,
+  ...governance,
+  ...(nativeExecutorContextArgs(p).length?[
+   'NATIVE SIGNED LOCAL EXECUTION CONTEXT: the host has resolved and verified the attached project, exact signed workspace, approved HEAD and approval. The legacy prysm_gacm interactive registration is deliberately disabled in this child, as in the existing governed core executor. It is not the authority for this attached execution.',
+   'Authorized workspace: '+p.existingWorkspace!.workspacePath,
+   'Authorized Git HEAD: '+p.startSha,
+   'Verify actual cwd and git rev-parse HEAD using local read-only commands. HOLD on actual identity drift. Do not query or relaunch a legacy MCP project registration, substitute another checkout, or dispatch another Codex process. Continue through the native signed workspace using its normal local capabilities; preserve all governing contracts and stop conditions.'
+  ]:[]),
+  'Objective: '+t.objective,'Allowed: '+t.allowedPaths.join(', ')+'; forbidden: '+t.forbiddenPaths.join(', '),...scopeHandoff(t),executionMode,
   'Do not reset, stash, commit, push, deploy, publish, use network, use other models, or use agents.',
   ...(p.businessDispatch==='BUSINESS_MCP_V1'?['READ-ONLY PILOT: do not modify any workspace file. Inspect and report only.']:[]),
   'Only the current approved tranche. Independent verification occurs outside Codex.',
@@ -358,7 +382,24 @@ class LiveAdapters implements BatchAdapters{
     const available=await cmd(exe,args,this.worktree,Math.min(15000,remaining)).catch(()=>null);
     if(!available||available.code!==0||available.termination)throw Error('VERIFIER_EXECUTABLE_UNAVAILABLE:'+executable);
   }
-  if(p.existingWorkspace){await assertSignedWorkspaceBaseline(p,s,this.worktree);return;}
+  if(p.existingWorkspace){
+   await assertSignedWorkspaceBaseline(p,s,this.worktree);
+   const contextArgs=nativeExecutorContextArgs(p);
+   if(contextArgs.length){
+    const remaining=this.remainingBatchMs();if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
+    // Read effective CLI configuration in the actual workspace before a builder attempt
+    // is consumed. Never save raw MCP configuration (it can contain private data).
+    const mcp=await cmd(process.execPath,[CODEX_CLI_JS,...contextArgs,'mcp','list','--json'],this.worktree,Math.min(15000,remaining));
+    if(mcp.termination||mcp.code!==0)throw Error('NATIVE_EXECUTOR_CONTEXT_UNVERIFIED');
+    const legacyMcp=assertNativeExecutorMcpIsolation(mcp.stdout);
+    await writeFile(path.join(this.proof,'native-executor-context-'+Date.now()+'.json'),JSON.stringify({
+      schema:'GACM_NATIVE_EXECUTOR_CONTEXT_V1',status:'PASS',planDigest:frozenDigest(p),workspace:this.worktree,
+      startSha:p.startSha,workspaceBindingSha256:p.existingWorkspace.bindingSha256,contextArgs,legacyMcp,
+      modelDispatched:false,observedAt:new Date().toISOString()
+    })+'\n',{flag:'wx'});
+   }
+   return;
+  }
   const current=await snapshot(this.worktree,p.startSha);
   if(!s.lastCandidate&&current.names.length)throw Error('UNRECONCILED_INITIAL_CANDIDATE');
   if(s.lastCandidate&&(s.lastCandidate.workspaceId!==this.worktree||s.lastCandidate.changeDigest!==current.digest))
@@ -387,7 +428,7 @@ class LiveAdapters implements BatchAdapters{
    if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
    const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',p.model,
     '-c','model_reasoning_effort="medium"','--sandbox',p.businessDispatch==='BUSINESS_MCP_V1'?'read-only':'workspace-write','-c','windows.sandbox="unelevated"',
-    '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',
+    '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',...nativeExecutorContextArgs(p),
      '--output-last-message',finalFile,prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining));
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
   if(p.model==='gpt-5.6-terra')assertTerraCodexIdentity(r.stderr,p.model,p.reasoningEffort);
