@@ -40,6 +40,10 @@ const digest = createHash("sha256").update(canonical(frozen)).digest("hex");
 if (approval.frozenDigest !== digest) throw new Error(`PLAN_DIGEST_MISMATCH:${digest}`);
 // This is intentionally before any private/public key read, generation, or approval write.
 await validateReadiness(plan);
+if(plan.model==='gpt-5.6-terra'){
+ const {assertPlan}=await import('../src/batch-coordinator.ts');
+ assertPlan(plan);
+}
 const trustedRootValue = process.env.GACM_TRUSTED_AUTHORITY_ROOT;
 const trustedRoot = trustedRootValue ? path.resolve(trustedRootValue) : "";
 const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -79,7 +83,7 @@ else {
   console.log(`OWNER_SIGNING_IDENTITY_INITIALIZED:${publicPath}`);
 }
 const rl = createInterface({ input, output });
-const answer = await rl.question(`Authorize signing frozen batch ${plan.batchId} digest ${digest}. Type AUTHORIZE to continue: `);
+const answer = await rl.question(`Authorize signing frozen batch ${plan.batchId} digest ${digest}, model ${plan.model}, effort ${plan.reasoningEffort}. Type AUTHORIZE to continue: `);
 rl.close();
 if (answer.trim() !== "AUTHORIZE") throw new Error("OWNER_AUTHORIZATION_NOT_CONFIRMED");
 if (!expiresAt || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now() + plan.maxDurationSeconds * 1000)

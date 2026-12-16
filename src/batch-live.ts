@@ -99,6 +99,20 @@ export async function readCanonicalAuthority(sourcePath:string):Promise<Authorit
    throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_INVALID');
  return {sourcePath,repository,commit,source,digest:sha(text),excerpt:text.split(/\r?\n/).slice(0,28).join('\n')};
 }
+/** Check native CLI-reported startup identity, not prose generated after the prompt.
+ * This is local execution evidence, not an independent provider billing attestation. */
+export function assertTerraCodexIdentity(stderr:string,model:string,effort:string):void{
+ const lines=stderr.split(/\r?\n/);
+ const header=lines.findIndex((s,i)=>i<12&&/^OpenAI Codex v[0-9][^\r\n]*$/.test(s));
+ if(header<0||lines[header+1]!=='--------')throw Error('EXECUTOR_MODEL_IDENTITY_UNVERIFIED');
+ const end=lines.indexOf('--------',header+2);
+ if(end<0||end-header>20)throw Error('EXECUTOR_MODEL_IDENTITY_UNVERIFIED');
+ const fields=lines.slice(header+2,end);
+ for(const [key,expected] of [['model',model],['provider','openai'],['reasoning effort',effort]]){
+  const values=fields.filter(s=>s.startsWith(key+':'));
+  if(values.length!==1||values[0]!==key+': '+expected)throw Error('EXECUTOR_MODEL_IDENTITY_MISMATCH:'+key);
+ }
+}
 export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,failure?:string,
   mode?:ExecutionMode,authority?:AuthorityHandoff){
  const effectiveMode=mode??(attempt>1?'INDEPENDENT_CHECK_REPAIR':'INITIAL_BUILD');
@@ -376,6 +390,7 @@ class LiveAdapters implements BatchAdapters{
     '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',
      '--output-last-message',finalFile,prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining));
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
+  if(p.model==='gpt-5.6-terra')assertTerraCodexIdentity(r.stderr,p.model,p.reasoningEffort);
   let candidate=await snapshot(this.worktree,p.startSha);
   const finalText=await readFile(finalFile,'utf8').catch(()=>'');
   const blocked=!!r.termination||executorBlocked(r.code,finalText);

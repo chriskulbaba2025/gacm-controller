@@ -35,7 +35,8 @@ export type BatchPlan = {
   projectAttachmentDigest?: string; governanceCommit?: string; governanceDigest?: string;
   businessDispatch?: 'BUSINESS_MCP_V1';
   standingAuthority?: StandingAuthority;
-  model: 'gpt-5.6-luna'; reasoningEffort: 'medium';
+  model: 'gpt-5.6-luna'|'gpt-5.6-terra'; reasoningEffort: 'medium';
+  readinessProtocol?: {schema:string;policyDigest:string;receiptPath:string;policyPath:string;minimumIndependentScore:number};
   maxExecutions: number; maxDurationSeconds: number; maxSessionDurationSeconds?: number;
   maxProviderSpendUsd: number; estimatedProviderSpendUsd?: number;
   permitsProductionMutation: false; permitsPushMergeDeployPublish: false; permitsSubagents: false;
@@ -118,7 +119,20 @@ export function assertPlan(plan:BatchPlan):void {
        typeof w.workspacePath!=='string'||!path.isAbsolute(w.workspacePath)||typeof w.executionBranch!=='string'||!w.executionBranch||
        !/^[a-f0-9]{64}$/.test(w.bindingSha256)||!/^[a-f0-9]{64}$/.test(w.initialCandidateDigest))throw Error('INVALID_SIGNED_WORKSPACE_BINDING');
   }
-  if(plan.model!=='gpt-5.6-luna'||plan.reasoningEffort!=='medium')throw Error('UNAUTHORIZED_MODEL_OR_EFFORT');
+  if(!['gpt-5.6-luna','gpt-5.6-terra'].includes(plan.model)||plan.reasoningEffort!=='medium')throw Error('UNAUTHORIZED_MODEL_OR_EFFORT');
+  // Terra is an explicit signed-plan selection, never an escalation from an existing Luna batch.
+  // Restrict the opt-in to the currently verified local product admission mechanism.
+  if(plan.model==='gpt-5.6-terra'){
+    const r=plan.readinessProtocol;
+    if(!plan.projectAttachmentDigest||!plan.existingWorkspace||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined||
+       plan.project==='charter-maintenance'||/(?:^|[/:])(?:gacm-trial|gacm-controller|gacm-qualification-sandbox)(?:\.git)?$/i.test(plan.repository)||
+       plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||
+       !r||r.schema!=='GACM_DESIGN_READINESS_PROTOCOL_V1'||!/^[a-f0-9]{64}$/.test(r.policyDigest)||
+       r.receiptPath!=='plans/'+plan.batchId+'.readiness.json'||typeof r.policyPath!=='string'||!r.policyPath||
+       !Number.isSafeInteger(r.minimumIndependentScore)||r.minimumIndependentScore<97||r.minimumIndependentScore>100||
+       typeof plan.originalObjective!=='string'||!plan.originalObjective.trim()||!plan.requiredCriteria?.length)
+      throw Error('UNAUTHORIZED_TERRA_SCOPE');
+  }
   if(!Number.isFinite(plan.maxProviderSpendUsd)||plan.maxProviderSpendUsd<0||plan.maxProviderSpendUsd>50||
       (plan.estimatedProviderSpendUsd!==undefined&&(!Number.isFinite(plan.estimatedProviderSpendUsd)||plan.estimatedProviderSpendUsd<0||plan.estimatedProviderSpendUsd>plan.maxProviderSpendUsd))||
       plan.permitsProductionMutation!==false||
