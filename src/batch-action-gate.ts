@@ -85,7 +85,7 @@ export class ActionGate{
  /** A recovery retry reuses the already-authorized verifier step. It cannot
   * authorize execution, change the recipe, or move the gate backwards. */
  authorizeVerificationRetry(a:ProposedAction){
-  if(this.state!=='VERIFICATION'||this.currentStep?.step_id===undefined||a.action_kind!=='INDEPENDENT_VERIFY'){
+  if(this.state!=='VERIFICATION'||this.currentStep?.step_id!==a.step_id||a.action_kind!=='INDEPENDENT_VERIFY'){
    this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');
   }
   const rule=this.currentStep.allowed_actions.find(r=>r.action_kind===a.action_kind&&r.tools.includes(a.tool)&&
@@ -94,6 +94,14 @@ export class ActionGate{
   const c=rule.parameter_constraints,keys=Object.keys(a.parameters);
   if(keys.some(k=>!c.allowed_keys.includes(k))||c.required_keys.some(k=>!keys.includes(k))){this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');}
   for(const [k,v] of Object.entries(c.exact||{}))if(!Object.is(a.parameters[k],v)){this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');}
+  for(const [k,allowed] of Object.entries(c.allowed_values||{}))if(!allowed.some(v=>Object.is(a.parameters[k],v))){
+   this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');
+  }
+  for(const [k,prefixes] of Object.entries(c.string_prefixes||{}))if(typeof a.parameters[k]!=='string'||
+    !prefixes.some(p=>(a.parameters[k] as string).startsWith(p))){
+   this.state='BLOCKED';throw Error('RECOVERY_ACTION_AUTHORITY_DENIED');
+  }
+  this.decisions.push({action:a.action_id,result:'ALLOW',step:a.step_id});
   return 'ALLOW' as const;
  }
  recordVerificationRetry(action:string,result:string,evidence:string[]){

@@ -1,3 +1,4 @@
+import {useTestRepositories} from "./selftest-repositories.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import {
@@ -9,8 +10,10 @@ import {
 } from "./core.js";
 import { PRYSM_BINDINGS } from "./config.js";
 
+assert.equal(PRYSM_BINDINGS.prysm.root.toLowerCase(), "c:\\g\\p001");
+useTestRepositories("prysm","candidate");
 const normal = await getProjectStatus("prysm");
-assert.equal(normal.root.toLowerCase(), "c:\\g\\p001");
+assert.equal(normal.root.toLowerCase(), PRYSM_BINDINGS.prysm.root.toLowerCase());
 assert.equal(normal.branch, PRYSM_BINDINGS.prysm.authoritativeRef);
 assert.equal(normal.sha, PRYSM_BINDINGS.prysm.authoritativeSha);
 assert.equal(normal.dirty, false);
@@ -60,7 +63,7 @@ assert.throws(() => assertAcceptedPrysmRun({
   binding: "prysm_candidate_offline_test",
   branch: candidate.branch,
   sha: candidate.sha
-}, { ...candidate, root: "C:\\g\\p001" }), /requires workspace root/);
+}, { ...candidate, root: normal.root }), /requires workspace root/);
 assert.throws(() => assertAcceptedPrysmRun({
   binding: "prysm_candidate_offline_test",
   branch: candidate.branch,

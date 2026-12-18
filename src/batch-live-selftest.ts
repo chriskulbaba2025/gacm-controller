@@ -1,7 +1,7 @@
 /** Actual live-adapter sandbox integration with simulated, zero-provider Codex. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import os from 'node:os';import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {createHash,generateKeyPairSync,sign} from 'node:crypto';
@@ -44,7 +44,17 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await writeFile(fake,"const fs=require('node:fs'),path=require('node:path');"+
  "const a=process.argv.slice(2);"+
  "if(a[0]==='login'){console.log('Logged in using ChatGPT');process.exit(0)}"+
+ // Simulated sandbox (Charter C probe): runs the command directly, no restriction.
+ // Probe script: report a sandbox with child processes allowed; network inconclusive (no real connection in tests).
+ "if(a[0]==='sandbox'&&a.some(x=>x.includes('GACM_SANDBOX_PROBE'))){console.log('GACM_SANDBOX_PROBE '+JSON.stringify({piped:'OK',ignored:'OK',network:'ERROR:SIMULATED'}));process.exit(0)}"+
+ "if(a[0]==='sandbox'){const i=a.indexOf('--'),r=require('node:child_process').spawnSync(a[i+1],a.slice(i+2),{encoding:'utf8'});"+
+ "process.stdout.write(r.stdout||'');process.stderr.write(r.stderr||'');process.exit(r.status??1)}"+
+ // Simulated catalog (Charter F model verification).
+ "if(a[0]==='debug'&&a[1]==='models'){console.log(JSON.stringify({models:[{slug:'gpt-5.6-luna',visibility:'list',supported_reasoning_levels:[{effort:'low'},{effort:'medium'},{effort:'high'}]},{slug:'gpt-5.6-terra',visibility:'hide',supported_reasoning_levels:[{effort:'medium'}]}]}));process.exit(0)}"+
  "if(a[0]!=='exec')process.exit(2);"+
+ // Identity header as printed by the real Codex CLI (checked for every executor).
+ "{const em=(a.find(x=>x.startsWith('model_reasoning_effort='))||'').match(/\"([a-z]+)\"/);"+
+ "process.stderr.write('OpenAI Codex v0.0.0-fake\\n--------\\nworkdir: x\\nmodel: '+a[a.indexOf('-m')+1]+'\\nprovider: openai\\nreasoning effort: '+(em?em[1]:'?')+'\\n--------\\n');}"+
  "const dir=a[a.indexOf('-C')+1],final=a[a.indexOf('--output-last-message')+1];"+
  "const prompt=a[a.length-1],m=prompt.match(/tranche (T[1-3]) attempt (\\d+)/);"+
  "if(!m)process.exit(3);"+
@@ -112,6 +122,34 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
   approverId:plan.approval.approverId,frozenDigest:plan.approval.frozenDigest,expiresAt:'2099-01-01T00:00:00Z'};
  const signature=sign(null,Buffer.from(canonical(record)),privateKey).toString('base64');
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...record,signature}));
+ // Exercise the actual live verifier through the coordinator with a constructed
+ // gate and synthetic builder receipt; no model or provider is called.
+ const {LiveAdapters,snapshot,readCanonicalAuthority}=await import('./batch-live.js');
+ const {ActionGate}=await import('./batch-action-gate.js');
+ const {BatchCoordinator,JsonBatchStateStore}=await import('./batch-coordinator.js');
+ const realAuthority=await readCanonicalAuthority(path.join(root,'authority','CANONICAL-AUTHORITY.md'));
+ const sourceSnapshot=await snapshot(source,startSha);
+ const heldProof=path.join(root,'authority-hold-tests');await mkdir(heldProof);
+ for(const kind of ['authority','action'])for(let iteration=0;iteration<2;iteration++){
+  const live=new LiveAdapters(plan as any,heldProof,checks,path.join(root,'authority','CANONICAL-AUTHORITY.md')) as any;
+  live.worktree=source;live.batchStartedAt=new Date().toISOString();
+  live.authority=kind==='authority'?{...realAuthority,digest:'0'.repeat(64)}:realAuthority;
+  const recipe=JSON.parse(await readFile(path.join(recipes,'T1.json'),'utf8'));
+  if(kind==='action')recipe.steps[1].allowed_actions[0].tools=['denied-verifier'];
+  const gate=new ActionGate(recipe,'T1');
+  gate.authorize({action_id:'builder',step_id:'execute',action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:bare,
+   parameters:{tranche:'T1',model:'gpt-5.6-luna',effort:'medium',attempt:1}});
+  gate.recordResult('builder','EXECUTED',['fixture-builder']);live.gates.set('same-run',gate);
+  const cand={workspaceId:source,sourceSha:startSha,changeDigest:sourceSnapshot.digest,changedPaths:[]};
+  const adapters:any={verifyApproval:async(p:any,d:string)=>({status:'PASS',authorityId:p.approval.authorityRecord,digest:d}),
+   preflight:async()=>{},execute:async()=>({runId:'same-run',candidate:cand,model:plan.model,effort:plan.reasoningEffort,status:'EXECUTED'}),
+   verifyCandidateScope:async()=>{},verify:(p:any,t:any,r:any)=>live.verify(p,t,r)};
+  const state=await new BatchCoordinator(adapters,new JsonBatchStateStore(await mkdtemp(path.join(root,'hold-state-')))).run(plan as any);
+  assert.equal(state.reason,kind==='authority'?'VERIFIER_AUTHORITY_NOT_CURRENT':'VERIFIER_ACTION_NOT_AUTHORIZED');
+  assert.equal(state.phase,'HOLD');assert.equal(state.accepted.length,0);assert.equal(state.outcomes?.[0]?.evidenceRefs?.length,1);
+  await live.closeDependencyCache();
+ }
+ assert.equal((await readdir(heldProof)).filter(x=>x.startsWith('verifier-authority-hold-')).length,4);
  const shortLived={...record,expiresAt:new Date(Date.now()+60_000).toISOString()};
  const shortSignature=sign(null,Buffer.from(canonical(shortLived)),privateKey).toString('base64');
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...shortLived,signature:shortSignature}));
@@ -142,6 +180,20 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await rm(path.join(worktree,'src','T3.txt'));
  await writeFile(path.join(proof,'BATCH-'+plan.batchId,'state',plan.batchId+'.json'),
    canonical(checkpoint));
+ // Exercise the real readiness validator and live adapter on an already-started batch.
+ const readinessFile=path.join(root,(plan as any).readinessProtocol.receiptPath);
+ const freshReadiness=await readFile(readinessFile,'utf8');
+ const expiredReadiness=JSON.parse(freshReadiness);
+ expiredReadiness.createdAt=new Date(Date.now()-120000).toISOString();
+ expiredReadiness.expiresAt=new Date(Date.now()-60000).toISOString();
+ await writeFile(readinessFile,JSON.stringify(expiredReadiness));
+ const blocked=await runApprovedBatch(plan as any);
+ assert.equal(blocked.reason,'BLOCKED:READINESS_RECEIPT_INVALID');
+ assert.equal(blocked.executionCount,3);assert.deepEqual(blocked.accepted.map(x=>x.trancheId),['T1','T2']);
+ const {continuationReadinessCurrent}=await import('./batch-live.js');
+ assert.equal(await continuationReadinessCurrent(plan as any),false);
+ await writeFile(readinessFile,freshReadiness);
+ assert.equal(await continuationReadinessCurrent(plan as any),true);
  const resumed=await runApprovedBatch(plan as any);
  assert.equal(resumed.phase,'COMPLETE',resumed.reason||'resume must complete');
  assert.equal(resumed.executionCount,4,'resumed batch must not replay accepted T1/T2');
@@ -206,5 +258,66 @@ test('snapshot preserves legitimate embedded-dot path components and rejects tra
   for(const n of names)assert.doesNotThrow(()=>assertSnapshotRelativePath(n));
   for(const n of ['../escape','src/../escape','/absolute','C:/absolute','C:relative','src\\..\\escape','src//file','src/./file','src/.. /escape','.git/config','src/.GIT/config','src/.git./config','src/file:stream','src/trailing.','src/trailing '])
    assert.throws(()=>assertSnapshotRelativePath(n),/UNSAFE_PATH/,n);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('C3.1 binds proof across restart, suppresses Node warnings and rejects other stderr in a real Git fixture',async()=>{
+ const {controlFor,oracleLoader,recordBefore,readBefore,afterVerdict,expectedBefore}=await import('./cp03-control.js');
+ const {canonical,frozenDigest}=await import('./batch-coordinator.js');
+ const {snapshot,cp03VerifierEnvironment}=await import('./batch-live.js');
+ const {spawnSync}=await import('node:child_process');
+ const root=await mkdtemp(path.join(os.tmpdir(),'cp03-course-'));
+ try{
+  const w=path.join(root,'work'),proof=path.join(root,'proof'),file=path.join(root,'oracle.mjs');
+  await mkdir(w);await mkdir(proof);
+  await command(w,'git',['init','-q']);await command(w,'git',['config','user.email','fixture@example.invalid']);
+  await command(w,'git',['config','user.name','fixture']);await writeFile(path.join(w,'value'),'red');
+  await command(w,'git',['add','value']);await command(w,'git',['commit','-qm','start']);
+  const startSha=await command(w,'git',['rev-parse','HEAD']);
+  const source=[
+   "import {readFileSync} from 'node:fs';const pass=readFileSync('value','utf8')==='green';",
+   "process.emitWarning('CP03 fixture warning', 'DeprecationWarning');",
+   "if(readFileSync('value','utf8')==='diagnostic') console.error('unexpected oracle diagnostic');",
+   "const row={text:'expected',evidenceRefs:[]};const historical=['2.0.0','3.0.0','4.0.0'].flatMap(version=>['actual','reordered-decisions','no-commercial-decisions','multiple-opportunities'].map(control=>({version,control,same:true})));",
+   "console.log(JSON.stringify({id:process.argv[2],pass,detail:{history:{pass:true,code:0,logHash:'0'.repeat(64)},historical,newVersion:pass?'5.0.0':'4.0.0',original:row,current:row,reversed:row,absent:row}}));process.exitCode=pass?0:1;"
+  ].join('\n');
+  await writeFile(file,source);
+  const args=['--input-type=module','-e',oracleLoader,file,sha(source),'C3.1'];
+  const run=async(env=cp03VerifierEnvironment())=>{const r=spawnSync(process.execPath,args,{cwd:w,env,encoding:'utf8',timeout:10000});
+   return {code:r.status!,stdout:r.stdout,stderr:r.stderr};};
+  const digest=async()=>(await snapshot(w,startSha)).digest;
+  const warningsEnabled={...cp03VerifierEnvironment(),NODE_NO_WARNINGS:'0'};
+  const red=await run();assert.equal(red.code,1,red.stderr);assert.equal(red.stderr,'');
+  const c={id:'C3.1',executable:'node',args,timeoutSeconds:10,externalInputs:[{path:file,sha256:sha(source)}],
+   expectedFailureSha256:sha(canonical(JSON.parse(red.stdout)))};
+  const t={id:'correction',maxAttempts:1,verificationContractDigest:sha(canonical({checks:[c]})),executionRecipeDigest:sha('recipe')};
+  const p:any={batchId:'cp03',project:'production-prysm',startSha,existingWorkspace:{bindingSha256:sha('workspace'),initialCandidateDigest:await digest()},
+   projectAttachmentDigest:sha('attachment'),tranches:[t],readinessProtocol:{},maxProviderSpendUsd:0};
+  assert.equal(controlFor(p,t as any,[c],root),c);
+  assert.throws(()=>controlFor(p,t as any,[{...c,args:['-e','process.exit(1)']}],root),/CONTRACT_REQUIRED/);
+  const b={p,t:t as any,c,proof};
+  const rehearsal=await recordBefore(b,'QUALIFICATION',digest,run);
+  await assert.rejects(readBefore(b,rehearsal.sha256),/BINDING_DRIFT/);
+  const result=await recordBefore(b,'DISPATCH',digest,run);
+  const restored=JSON.parse(JSON.stringify(b));assert.equal(await readBefore(restored,result.sha256),result.file);
+  await assert.rejects(readBefore(restored),/MISSING/);
+  const wrong=structuredClone(b);wrong.p.batchId='different';
+  assert.notEqual(frozenDigest(wrong.p),frozenDigest(p));await assert.rejects(readBefore(wrong,result.sha256),/BINDING_DRIFT/);
+  const altered=JSON.parse(red.stdout);altered.detail.history.pass=false;
+  for(const r of [{...red,stdout:JSON.stringify(altered)},{...red,code:0},{...red,stderr:'SyntaxError'},{...red,stdout:'{"id":"C3.1","pass":false}'},{...red,termination:'TIMEOUT' as const}]){
+   assert.equal(expectedBefore(c,r),false);assert.equal(afterVerdict(r),'HOLD');
+  }
+  assert.equal(afterVerdict(red),'FAIL');
+  await writeFile(path.join(w,'value'),'green');
+  const warned=await run(warningsEnabled);
+  assert.equal(warned.code,0);assert.match(warned.stderr,/CP03 fixture warning/);
+  assert.equal(afterVerdict(warned),'HOLD');
+  const green=await run();assert.equal(green.stderr,'');assert.equal(afterVerdict(green),'PASS');assert.equal(expectedBefore(c,green),false);
+  await writeFile(path.join(w,'value'),'diagnostic');
+  const diagnostic=await run();assert.match(diagnostic.stderr,/unexpected oracle diagnostic/);
+  assert.equal(afterVerdict(diagnostic),'HOLD');assert.equal(expectedBefore(c,diagnostic),false);
+  await assert.rejects(recordBefore(b,'DISPATCH',digest,run),/CANDIDATE_DRIFT/);
+  await writeFile(result.file,'{}');await assert.rejects(readBefore(b,result.sha256),/DIGEST_DRIFT/);
+  await writeFile(file,source+'\n');await assert.rejects(recordBefore(b,'DISPATCH',digest,run),/EXTERNAL_INPUT_DRIFT/);
  }finally{await rm(root,{recursive:true,force:true});}
 });

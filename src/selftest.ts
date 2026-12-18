@@ -1,3 +1,4 @@
+import {useTestRepositories} from "./selftest-repositories.js";
 import {
   configuredModel,
   getGitDiff,
@@ -7,6 +8,7 @@ import {
 } from "./core.js";
 
 async function main() {
+  useTestRepositories("gacm","prysm","other");
   const prysm = await getProjectStatus("prysm");
   const gacm = await getProjectStatus("gacm");
   const sandbox = await getProjectStatus("sandbox");
@@ -18,7 +20,7 @@ async function main() {
 
   let escapeRejected = false;
   try {
-    await readProjectFile("prysm", "..\\gacm-trial\\README.md");
+    await readProjectFile("prysm", "../gacm-trial/README.md");
   } catch {
     escapeRejected = true;
   }

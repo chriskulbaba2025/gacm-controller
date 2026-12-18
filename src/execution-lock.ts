@@ -103,3 +103,26 @@ export async function executionBusy(proofRoot:string):Promise<boolean>{
  const dir=path.join(proofRoot,leaseDir);
  try{await physicalDir(dir);return (await active(dir)).length>0;}catch(e){if(enoent(e))return false;throw e;}
 }
+/** Read-only lease visibility for one batch (status-first continuation). Never creates,
+ * steals or removes a lease. A lease whose process is gone is reported STALE so the
+ * caller fails closed and investigates; it is never treated as free. */
+export type BatchLeaseStatus={state:'NONE'|'LIVE'|'STALE'|'UNREADABLE';owner?:string;pid?:number;since?:string;detail?:string};
+export function processAlive(pid:number):boolean{
+ try{process.kill(pid,0);return true;}catch(e){return (e as NodeJS.ErrnoException).code==='EPERM';}
+}
+export async function batchLeaseStatus(proofRoot:string,batchId:string,alive:(pid:number)=>boolean=processAlive):Promise<BatchLeaseStatus>{
+ if(!/^[A-Za-z0-9._-]{3,120}$/.test(batchId))return {state:'UNREADABLE',detail:'INVALID_BATCH_ID'};
+ const owners=new Set(['batch-'+batchId,'launch-'+batchId]);
+ const found:Lease[]=[];
+ try{
+  const r=JSON.parse(await readFile(path.join(proofRoot,exclusiveName),'utf8')) as Lease;
+  if(r?.schema!=='GACM_EXECUTION_LEASE_V1'||!Number.isSafeInteger(r.pid))return {state:'UNREADABLE',detail:'EXCLUSIVE_LEASE_INVALID'};
+  if(owners.has(r.owner))found.push(r);
+ }catch(e){if(!enoent(e))return {state:'UNREADABLE',detail:'EXCLUSIVE_LEASE_UNREADABLE'};}
+ const dir=path.join(proofRoot,leaseDir);
+ try{for(const r of await active(dir))if(owners.has(r.owner))found.push(r);}
+ catch(e){if(!enoent(e))return {state:'UNREADABLE',detail:String(e instanceof Error?e.message:e).slice(0,120)};}
+ if(!found.length)return {state:'NONE'};
+ const r=found[0];
+ return {state:alive(r.pid)?'LIVE':'STALE',owner:r.owner,pid:r.pid,since:r.since};
+}

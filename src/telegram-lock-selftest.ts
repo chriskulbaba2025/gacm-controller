@@ -2,18 +2,22 @@ import net from "node:net";
 import { spawn } from "node:child_process";
 
 const host = "127.0.0.1";
-const port = 49831;
 
 const holder = net.createServer();
 await new Promise<void>((resolve, reject) => {
   holder.once("error", reject);
-  holder.listen(port, host, () => resolve());
+  holder.listen(0, host, () => resolve());
 });
+
+const address = holder.address();
+if (!address || typeof address === "string") throw new Error("Could not determine the test lock port.");
+const port = address.port;
 
 const child = spawn(process.execPath, ["--import", "tsx", "src/telegram-main.ts"], {
   cwd: process.cwd(),
   windowsHide: true,
-  stdio: ["ignore", "pipe", "pipe"]
+  stdio: ["ignore", "pipe", "pipe"],
+  env: { ...process.env, GACM_TELEGRAM_LOCK_PORT: String(port) }
 });
 
 let stdout = "";

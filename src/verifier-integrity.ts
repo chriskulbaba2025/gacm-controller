@@ -1,0 +1,251 @@
+/**
+ * Independent verification integrity (Charter systemic correction H).
+ *
+ * Diagnosis (evidence/h/h-verifier-diagnosis.json): 4 accepted PASS receipts executed a test file the
+ * builder had modified, and 72 of 246 registered tranches let the builder write a file their independent
+ * checks execute. A check whose own inputs were written by the builder cannot by itself prove acceptance.
+ *
+ * Correction: when a check passes and the builder modified one of its inputs, run a FROZEN-VERIFIER CONTROL:
+ * the same check against the same candidate, with those inputs temporarily restored to their signed-baseline
+ * (startSha) versions. Acceptance requires the control to pass. A builder-authored input with no baseline
+ * version, a failing control, or a control that cannot run is a VERIFIER_INTEGRITY HOLD for owner review,
+ * never an automatic PASS. The candidate is restored byte-exactly and re-verified by digest.
+ */
+import {execFile} from 'node:child_process';
+import {copyFile,mkdir,lstat,readFile,realpath,readdir,mkdtemp,rm,writeFile,symlink} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import {physicalReadinessPath} from './operational-readiness.js';
+import {DependencySnapshotCache} from './dependency-snapshot.js';
+
+export type IntegrityCheck={id:string;executable:string;args:string[];timeoutSeconds?:number;inputFiles?:string[]};
+const PATHLIKE=/^[\w@.-][\w@./-]*\.(?:m?[jt]sx?|cjs|cts|mts|json|py)$/i;
+
+/** Workspace files a check executes or is configured by: path-like arguments, plus package.json for npm (scripts). */
+export function verifierInputs(c:IntegrityCheck):string[]{
+ const out=new Set<string>();
+ for(const a of c.args){
+  const x=a.replace(/^\.\//,'');
+  if(!x.startsWith('-')&&PATHLIKE.test(x)&&!x.split('/').some(p=>p===''||p==='.'||p==='..'||p.toLowerCase()==='.git'))out.add(x);
+ }
+ for(const file of c.inputFiles??[])out.add(file);
+ if(c.executable==='npm')out.add('package.json');
+ return [...out].sort();
+}
+/** Verifier inputs present in the candidate's changed set (relative to the signed startSha). */
+export function builderModifiedVerifierInputs(c:IntegrityCheck,changedNames:readonly string[]):string[]{
+ const changed=new Set(changedNames);
+ return verifierInputs(c).filter(n=>changed.has(n));
+}
+
+export type FrozenControlStatus='PASS'|'FAIL'|'NO_BASELINE'|'NOT_RUNNABLE';
+export type FrozenControlResult={status:FrozenControlStatus;file?:string;receipt?:string;reason:string};
+export type FrozenControlDeps={
+ root:string;startSha:string;proofDir:string;trancheId:string;candidateDigest:string;
+ /** Runs the check in root (same executable/arguments resolution as the main verifier). */
+ run:(c:IntegrityCheck,isolatedRoot:string)=>Promise<{code:number;stdout:string;stderr:string;termination?:string}>;
+ /** The caller must execute this runner under a qualified OS write restriction. */
+ protectedRun?:(c:IntegrityCheck,isolatedRoot:string)=>Promise<{code:number;stdout:string;stderr:string;termination?:string}>;
+ /** Candidate digest of root (batch-live snapshot). */
+ digest:()=>Promise<string>;
+ /** Baseline bytes of a repository path at startSha, or null when it did not exist there. */
+ baseline?:(name:string)=>Promise<Buffer|null>;
+ dependencyCache?:DependencySnapshotCache;
+ dependencyTimeoutMs?:number;
+};
+
+/** `git show <sha>:<path>` as raw bytes; null when the path is absent at that commit. */
+export function gitBaselineBytes(root:string,sha:string,name:string):Promise<Buffer|null>{
+ return new Promise(resolve=>execFile('git',['-C',root,'show',sha+':'+name],{encoding:'buffer',maxBuffer:64*1024*1024,windowsHide:true},
+  (err,stdout)=>resolve(err?null:stdout as Buffer)));
+}
+
+// The two children must be siblings. Only the unique verifier workspace is
+// writable by its sandbox. Windows grants writes throughout the global temp tree.
+export async function verifierScratch(kind:'probe'|'frozen'):Promise<string>{
+ if(process.platform!=='win32')return mkdtemp(path.join(os.tmpdir(),'gacm-'+kind+'-'));
+ const local=process.env.LOCALAPPDATA;
+ if(!local||!path.isAbsolute(local))throw Error('FROZEN_LOCALAPPDATA_UNAVAILABLE');
+ let dir=await physicalReadinessPath(local);
+ const temp=await realpath(os.tmpdir());
+ for(const name of ['OmnipresenceCharter',kind]){
+  dir=path.join(dir,name);
+  const rel=path.relative(temp,dir);
+  if(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep))throw Error('FROZEN_TEMP_ROOT_DENIED');
+  await mkdir(dir).catch(e=>{if(e.code!=='EEXIST')throw e;});
+  dir=await physicalReadinessPath(dir);
+  if(!(await lstat(dir)).isDirectory())throw Error('FROZEN_SCRATCH_UNSAFE');
+ }
+ return mkdtemp(path.join(dir,'run-'));
+}
+
+/** Run the frozen control in a disposable copy. Never swap files in the
+ * candidate. The copy must contain physical parents and regular target files.
+ * A failed copy or unsupported filesystem fails closed. */
+export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonly string[],d:FrozenControlDeps):Promise<FrozenControlResult>{
+ if(c.args.some(a=>path.isAbsolute(a)||path.win32.isAbsolute(a)||a.split(/[\\/]/).includes('..')))
+  return {status:'NOT_RUNNABLE',reason:'VERIFIER_ARGUMENT_OUTSIDE_ISOLATED_WORKSPACE'};
+ const baselineOf=d.baseline??((n:string)=>gitBaselineBytes(d.root,d.startSha,n));
+ const baselines:Array<{name:string;bytes:Buffer}>=[];
+ for(const name of modified){
+  if(path.isAbsolute(name)||path.win32.isAbsolute(name)||name.includes('\\')||name.includes(':')||
+   name.split('/').some(p=>!p||p==='.'||p==='..'||p.toLowerCase()==='.git'||/[. ]$/.test(p)))
+   return {status:'NOT_RUNNABLE',file:name,reason:'VERIFIER_INPUT_PATH_ESCAPED'};
+  // Early rejection is diagnostic only. All writes occur in the private copy.
+  let parent=path.resolve(d.root);
+  for(const part of name.split('/').slice(0,-1)){
+   parent=path.join(parent,part);
+   try{const st=await lstat(parent);if(st.isSymbolicLink()||!st.isDirectory())
+    return {status:'NOT_RUNNABLE',file:name,reason:'VERIFIER_INPUT_UNSAFE_PARENT'};}
+   catch{return {status:'NOT_RUNNABLE',file:name,reason:'VERIFIER_INPUT_PARENT_UNAVAILABLE'};}
+  }
+  const bytes=await baselineOf(name);
+  if(!bytes)return {status:'NO_BASELINE',file:name,reason:'VERIFIER_INPUT_AUTHORED_BY_BUILDER'};
+  baselines.push({name,bytes});
+ }
+ const before=await d.digest();
+ if(before!==d.candidateDigest)throw Error('VERIFIER_CONTROL_CANDIDATE_DRIFT');
+ const scratch=await verifierScratch('frozen');
+ const isolated=path.join(scratch,'workspace');
+ let r:{code:number;stdout:string;stderr:string;termination?:string};
+ let journal='';
+ let dependencyBefore='';let dependencyChanged=false;let sourceDependencyPath:string|undefined;
+ const lockFingerprint=async()=>{
+  const hash=createHash('sha256');for(const rel of ['package-lock.json','node_modules/.package-lock.json']){
+   try{const f=path.join(d.root,rel),st=await lstat(f);if(!st.isFile()||st.isSymbolicLink()||st.size>32*1024*1024)throw Error('DEPENDENCY_LOCK_UNSAFE');const b=await readFile(f);hash.update(rel+'\0present\0');hash.update(b);}
+   catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;hash.update(rel+'\0missing\0');}
+  }return hash.digest('hex');
+ };
+ try{
+  await new Promise<void>((resolve,reject)=>execFile('git',['clone','--local','--no-hardlinks','--no-checkout','--',path.resolve(d.root),isolated],
+   {windowsHide:true,maxBuffer:1024*1024},err=>err?reject(err):resolve()));
+  await new Promise<void>((resolve,reject)=>execFile('git',['-C',isolated,'read-tree','HEAD'],
+   {windowsHide:true,maxBuffer:1024*1024},err=>err?reject(err):resolve()));
+  // Copy only tracked and nonignored untracked files. Ignored files such as
+  // .env are outside the frozen candidate and must never enter the verifier copy.
+  const listed=await new Promise<Buffer>((resolve,reject)=>execFile('git',
+   ['-C',path.resolve(d.root),'ls-files','--cached','--others','--exclude-standard','-z'],
+   {encoding:'buffer',maxBuffer:64*1024*1024,windowsHide:true},(err,stdout)=>err?reject(err):resolve(stdout as Buffer)));
+  const paths=[...new Set(listed.toString('utf8').split('\0').filter(Boolean))];
+  const copyFileSet=async(name:string):Promise<void>=>{
+   if(path.isAbsolute(name)||path.win32.isAbsolute(name)||name.includes('\\')||
+    name.split('/').some(p=>!p||p==='.'||p==='..'||p.toLowerCase()==='.git'))
+    throw Error('VERIFIER_COPY_PATH_UNSAFE');
+   const parts=name.split('/');
+   let source=path.resolve(d.root),destination=isolated;
+   for(const [i,part] of parts.entries()){
+    source=path.join(source,part);destination=path.join(destination,part);
+    const st=await lstat(source);
+    if(st.isSymbolicLink())throw Error('VERIFIER_COPY_LINK_UNSAFE');
+    if(i<parts.length-1){
+     if(!st.isDirectory())throw Error('VERIFIER_COPY_TYPE_UNSAFE');
+     await mkdir(destination).catch(e=>{if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e;});
+    }else{
+     if(!st.isFile())throw Error('VERIFIER_COPY_TYPE_UNSAFE');
+     await copyFile(source,destination,1); // COPYFILE_EXCL
+    }
+   }
+  };
+  try{
+   for(const name of paths)await copyFileSet(name);
+  }catch(e){
+   if(e instanceof Error&&/^VERIFIER_COPY_(LINK|TYPE)_UNSAFE$/.test(e.message))
+    return {status:'NOT_RUNNABLE',reason:e.message};
+   throw e;
+  }
+  dependencyBefore=await lockFingerprint();
+  if(d.protectedRun){
+   try{
+    sourceDependencyPath=await realpath(path.join(d.root,'node_modules'));
+    if(!(await lstat(sourceDependencyPath)).isDirectory())return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_UNAVAILABLE'};
+    // Windows grants sandboxed processes access to the global temp directory.
+    // A source tree inside it cannot be protected by this workspace sandbox.
+    if(process.platform==='win32'){
+     const temp=await realpath(os.tmpdir()),rel=path.relative(temp,sourceDependencyPath);
+     if(rel===''||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel)))return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_SOURCE_IN_WRITABLE_TEMP'};
+    }
+    await symlink(sourceDependencyPath,path.join(isolated,'node_modules'),process.platform==='win32'?'junction':'dir');
+   }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_UNAVAILABLE'};}
+  }else{
+   const dependencyCache=d.dependencyCache??new DependencySnapshotCache();
+   try{await dependencyCache.copy(d.root,path.join(isolated,'node_modules'),d.dependencyTimeoutMs??Math.min((c.timeoutSeconds??60)*1000,30000));}
+   catch(e){return {status:'NOT_RUNNABLE',reason:e instanceof Error&&e.message==='DEPENDENCY_COPY_TIMEOUT'?'DEPENDENCY_COPY_TIMEOUT':'DEPENDENCY_UNAVAILABLE'};}
+   finally{if(!d.dependencyCache)await dependencyCache.close();}
+  }
+  const physical=await realpath(isolated);
+  for(const {name} of baselines){
+   let current=isolated;
+   for(const part of name.split('/').slice(0,-1)){
+    current=path.join(current,part);
+    const st=await lstat(current);
+    if(st.isSymbolicLink()||!st.isDirectory())return {status:'NOT_RUNNABLE',file:name,reason:'VERIFIER_INPUT_UNSAFE_PARENT'};
+   }
+   const target=path.join(isolated,name),st=await lstat(target);
+   if(st.isSymbolicLink()||!st.isFile()||path.resolve(await realpath(target))!==path.resolve(physical,name))
+    return {status:'NOT_RUNNABLE',file:name,reason:'VERIFIER_INPUT_UNSAFE_TYPE'};
+  }
+  journal=path.join(d.proofDir,'verifier-control-journal-'+d.trancheId+'-'+c.id+'-'+Date.now()+'.json');
+  await writeFile(journal,JSON.stringify({schema:'GACM_ISOLATED_VERIFIER_JOURNAL_V1',root:d.root,
+   candidateDigest:before,baselineSha:d.startSha,files:baselines.map(b=>b.name),candidateModified:false})+'\n',{flag:'wx'});
+  for(const {name,bytes} of baselines)await writeFile(path.join(isolated,name),bytes);
+  r=await (d.protectedRun??d.run)(c,isolated).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:'SPAWN_ERROR'}));
+  dependencyChanged=dependencyBefore!==await lockFingerprint();
+  if(sourceDependencyPath){
+   const linked=await realpath(path.join(isolated,'node_modules')).catch(()=>'');
+   if((process.platform==='win32'?linked.toLowerCase():linked)!==(process.platform==='win32'?sourceDependencyPath.toLowerCase():sourceDependencyPath))dependencyChanged=true;
+  }
+ }finally{await rm(scratch,{recursive:true,force:true});}
+ const after=await d.digest();
+ if(after!==before)throw Error('VERIFIER_CONTROL_RESTORE_DRIFT:'+journal);
+ const missing=/Cannot find (?:module|package) ['"]([^'"]+)['"]/i.exec(r.stderr+'\n'+r.stdout);
+ const dependencyUnavailable=r.code!==0&&!!missing&&!missing[1].startsWith('.')&&!path.isAbsolute(missing[1])&&!path.win32.isAbsolute(missing[1])&&!missing[1].startsWith('file:');
+ const status:FrozenControlStatus=r.termination||dependencyUnavailable||dependencyChanged?'NOT_RUNNABLE':r.code===0?'PASS':'FAIL';
+ const receipt=path.join(d.proofDir,'verifier-control-'+d.trancheId+'-'+c.id+'-'+Date.now()+'.json');
+ await writeFile(receipt,JSON.stringify({schema:'GACM_FROZEN_VERIFIER_CONTROL_V1',trancheId:d.trancheId,check:c,
+  candidate:before,restored:true,isolated:true,baselineSha:d.startSha,frozenInputs:baselines.map(b=>b.name),journal,
+  code:r.code,termination:r.termination??null,stdout:r.stdout,stderr:r.stderr,dependencyChanged,status})+'\n',{flag:'wx'});
+ return {status,receipt,reason:status==='PASS'?'':status==='FAIL'?'ORIGINAL_VERIFIER_FAILS_ON_CANDIDATE':dependencyChanged?'DEPENDENCY_LOCK_OR_LINK_DRIFT':dependencyUnavailable?'DEPENDENCY_UNAVAILABLE':'FROZEN_CONTROL_NOT_RUNNABLE:'+(r.termination??'')};
+}
+
+/** HOLD reason for a failed integrity control (no model repair: a builder cannot fix the verifier's independence). */
+export function verifierIntegrityReason(checkId:string,modified:readonly string[],res:FrozenControlResult):string{
+ return 'VERIFIER_INTEGRITY:'+res.status+':'+checkId+':'+(res.file??modified.join(','))+(res.reason?':'+res.reason:'');
+}
+
+/**
+ * Charter H: never repeatedly invoke an unchanged failing verifier without diagnosis.
+ * Applied on top of the signed eligibility (verificationRecovery): a deterministic verifier failure
+ * (could not spawn, no exit status) is not retried, and the same failure recurring on the unchanged
+ * candidate stops for diagnosis instead of consuming further retries.
+ */
+export function verifierRetryJustified(reason:string|undefined,previousReason?:string):{retry:boolean;stop?:string}{
+ const r=reason??'';
+ if(previousReason!==undefined&&r===previousReason)return {retry:false,stop:'VERIFIER_REPEATED_UNCHANGED_FAILURE:'+r};
+ if(/^VERIFIER_INFRASTRUCTURE_UNAVAILABLE:(?:SPAWN_ERROR|NO_EXIT_STATUS)$/.test(r))return {retry:false,stop:r};
+ return {retry:true};
+}
+
+/** Check the common static npm-script entry points against a signed, reviewed
+ * manifest. This does not discover dynamic imports or prove dependency closure.
+ * Complex shell scripts require a separately qualified verifier. */
+export async function assertDeclaredNpmInputs(root:string,c:IntegrityCheck):Promise<void>{
+ if(c.executable!=='npm')return;
+ if(!c.inputFiles?.length)throw Error('VERIFIER_INPUT_MANIFEST_REQUIRED');
+ const [verb,...rest]=c.args;
+ const name=verb==='test'&&rest.length===0?'test':verb==='run'&&rest.length===1?rest[0]:undefined;
+ if(!name||!/^[A-Za-z0-9:_-]+$/.test(name))throw Error('NPM_VERIFIER_SCRIPT_REQUIRES_REVIEW');
+ const file=path.join(root,'package.json'),st=await lstat(file);
+ if(!st.isFile()||st.isSymbolicLink()||path.resolve(await realpath(file))!==path.resolve(await realpath(root),'package.json'))
+  throw Error('NPM_VERIFIER_PACKAGE_UNSAFE');
+ const pkg=JSON.parse(await readFile(file,'utf8')) as {scripts?:Record<string,unknown>};
+ if(pkg.scripts?.['pre'+name]!==undefined||pkg.scripts?.['post'+name]!==undefined)
+  throw Error('NPM_VERIFIER_LIFECYCLE_REQUIRES_REVIEW');
+ const script=pkg.scripts?.[name];
+ if(typeof script!=='string'||!script.trim()||/[^A-Za-z0-9_./@=:-\s]/.test(script))
+  throw Error('NPM_VERIFIER_SCRIPT_REQUIRES_REVIEW');
+ const tokens=script.trim().split(/\s+/);
+ if(!['node','tsx','python','python3'].includes(tokens[0]))throw Error('NPM_VERIFIER_SCRIPT_REQUIRES_REVIEW');
+ const paths=tokens.slice(1).filter(x=>PATHLIKE.test(x.replace(/^\.\//,''))).map(x=>x.replace(/^\.\//,''));
+ if(!paths.length||paths.some(x=>!c.inputFiles!.includes(x)))throw Error('NPM_VERIFIER_INPUT_NOT_DECLARED');
+}

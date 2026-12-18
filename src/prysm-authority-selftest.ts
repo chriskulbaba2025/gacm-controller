@@ -1,12 +1,14 @@
+import {useTestRepositories} from "./selftest-repositories.js";
 import assert from "node:assert/strict";
 import { PROJECTS } from "./config.js";
 import { assertNamedCleanGitIdentity, assertAcceptedPrysmRun, assertPrysmAuthorityStatus, getProjectStatus, readGitIdentityAtRoot } from "./core.js";
 
 async function verify() {
-  const expected = "aeb5a82cee9e915cc8846739b6d16e90990f6871";
+  assert.equal(PROJECTS.prysm.authoritativeSha, "aeb5a82cee9e915cc8846739b6d16e90990f6871");
+  useTestRepositories("prysm");
   const cfg = PROJECTS.prysm;
 
-  assert.equal(cfg.authoritativeSha, expected);
+  const expected = cfg.authoritativeSha!;
   assert.equal(cfg.authoritativeRef, "repair/prysm-staging-writer-20261115");
 
   const status = await getProjectStatus("prysm");

@@ -1,3 +1,4 @@
+import {useTestRepositories} from "./selftest-repositories.js";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { lstat } from "node:fs/promises";
@@ -6,7 +7,9 @@ import { promisify } from "node:util";
 import { executionBranchName, workspaceDirectoryName } from "./workspace-bootstrap.js";
 
 const execFile = promisify(execFileCallback);
-const prysmRoot = "C:\\g\\p001";
+import {PROJECTS} from "./config.js";
+useTestRepositories("prysm");
+const prysmRoot = PROJECTS.prysm.root;
 const longRunId = `prysm-${"x".repeat(400)}-PRYSM-COVERAGE-STATUS-001-${"y".repeat(400)}`;
 const otherLongRunId = `${longRunId}-different`;
 
@@ -27,6 +30,7 @@ const { stdout: porcelain } = await execFile("git", ["-C", prysmRoot, "status", 
 assert.equal(String(porcelain).trim(), "", "actual PRYSM checkout must remain clean");
 const { stdout: tracked } = await execFile("git", ["-C", prysmRoot, "ls-files", "-z"], { windowsHide: true, maxBuffer: 20_000_000 });
 const files = String(tracked).split("\0").filter(Boolean);
+assert.ok(files.length > 0);
 let deepest = 0;
 for (const file of files) {
   const absolute = path.join(prysmRoot, file);
