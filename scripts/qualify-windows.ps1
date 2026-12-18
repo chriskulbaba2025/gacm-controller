@@ -22,13 +22,14 @@ function Invoke-LoggedCommand([string]$Name, [string]$Executable, [string[]]$Arg
     # Node's SQLite experimental warning) into a terminating PowerShell error.
     # Capture both streams and trust the process exit code instead.
     $ErrorActionPreference = 'Continue'
-    & $Executable @Arguments *>&1 | Tee-Object -FilePath $log | Out-Host
+    & $Executable @Arguments *>&1 | Tee-Object -FilePath $log | Out-Null
     $exitCode = $LASTEXITCODE
     [IO.File]::WriteAllText($log, [IO.File]::ReadAllText($log), [Text.UTF8Encoding]::new($false))
   } finally {
     $ErrorActionPreference = $previousPreference
     Pop-Location
   }
+  Write-Host ("{0}: exit {1}" -f $Name,$exitCode)
   return [pscustomobject]@{ name = $Name; exitCode = $exitCode; log = $log }
 }
 
@@ -44,7 +45,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $CandidatePath 'node_modules'))) {
 
 $nodeVersion = (& node --version).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'PREFLIGHT_FAIL: node is unavailable.' }
-$npmVersion = (& npm --version).Trim()
+$nodeExe = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+$npmCandidates = @((Join-Path (Split-Path $nodeExe -Parent) 'node_modules\npm\bin\npm-cli.js'), $env:npm_execpath)
+$npmCli = $npmCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+if (!$npmCli) { throw 'PREFLIGHT_FAIL: canonical Windows npm CLI unavailable.' }
+$env:npm_execpath = $npmCli
+$npmVersion = (& $nodeExe $npmCli --version).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'PREFLIGHT_FAIL: npm is unavailable.' }
 $gitVersion = (& git --version).Trim()
 $envInfo = [ordered]@{
@@ -52,6 +58,8 @@ $envInfo = [ordered]@{
   powershell = $PSVersionTable.PSVersion.ToString()
   node = $nodeVersion
   npm = $npmVersion
+  npmCli = $npmCli
+  npmCliSha256 = (Get-FileHash -LiteralPath $npmCli -Algorithm SHA256).Hash
   git = $gitVersion
   candidateSha = $head
   candidatePath = $CandidatePath
@@ -60,9 +68,15 @@ $envInfo = [ordered]@{
 [IO.File]::WriteAllText((Join-Path $ResultsPath 'environment.json'), ($envInfo | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
 
 $results = [System.Collections.Generic.List[object]]::new()
-$results.Add((Invoke-LoggedCommand 'typecheck' 'npm' @('run', 'typecheck') $CandidatePath))
+$results.Add((Invoke-LoggedCommand 'typecheck' $nodeExe @($npmCli, 'run', 'typecheck') $CandidatePath))
 $testFiles = @(Get-ChildItem -LiteralPath (Join-Path $CandidatePath 'src') -Filter '*selftest.ts' -File | Sort-Object Name)
-if ($testFiles.Count -ne 43) { throw "PREFLIGHT_FAIL: expected 43 selftests, found $($testFiles.Count). Review the test inventory before qualifying." }
+# The frozen candidate Git tree is the canonical inventory, not a stale exact count.
+$trackedTests = @(& git -C $CandidatePath ls-files -- 'src/*selftest.ts' | Sort-Object)
+if ($LASTEXITCODE -ne 0) { throw 'PREFLIGHT_FAIL: tracked selftest inventory unavailable.' }
+$actualTests = @($testFiles | ForEach-Object { 'src/' + $_.Name } | Sort-Object)
+if ($trackedTests.Count -lt 43 -or $trackedTests.Count -ne $actualTests.Count -or (Compare-Object -ReferenceObject $trackedTests -DifferenceObject $actualTests -CaseSensitive)) {
+  throw 'PREFLIGHT_FAIL: frozen tracked selftest inventory and physical test files disagree.'
+}
 foreach ($testFile in $testFiles) {
   $name = [IO.Path]::GetFileNameWithoutExtension($testFile.Name)
   $relative = 'src/' + $testFile.Name
@@ -77,6 +91,7 @@ $summary = [ordered]@{
   candidateSha = $ExpectedSha
   observedPostRunSha = $postHead
   testCount = $testFiles.Count
+  testInventory = $trackedTests
   typecheck = $results[0]
   passed = @($results | Where-Object { $_.exitCode -eq 0 }).Count
   failed = @($results | Where-Object { $_.exitCode -ne 0 }).Count
