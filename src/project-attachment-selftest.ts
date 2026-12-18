@@ -117,13 +117,11 @@ test("owner-enrolled projects use signed, current, isolated batch authority with
    }finally{git(first.source,["switch","main"]);}
   });
   await t.test("attachment is not execution approval; native batch holds before any executor",async()=>{
-   const unsigned=await runApprovedBatch(plan);
-   assert.equal(unsigned.phase,"HOLD",unsigned.reason??"");
-   assert.match(unsigned.reason??"",/APPROVAL_MISSING_STALE_OR_UNTRUSTED/);
-   assert.equal(unsigned.executionCount,0);
+   await assert.rejects(runApprovedBatch(plan),/FRESH_BATCH_APPROVAL_MISSING_STALE_OR_UNTRUSTED_NO_PROOF/);
    assert.equal(batchProofLocation(first.id,plan.batchId).root,path.join(authority,"proof"));
-   assert.equal((await loadBoundBatchState(first.id,plan.batchId))?.executionCount,0);
-   await assert.rejects(()=>loadBoundBatchState(second.id,plan.batchId),/SCOPE_OR_IDENTITY_DENIED/);
+   assert.equal(await loadBoundBatchState(first.id,plan.batchId),null);
+   assert.equal(await loadBoundBatchState(second.id,plan.batchId),null);
+   await assert.rejects(readFile(path.join(batchProofLocation(first.id,plan.batchId).proofDirectory,'frozen-plan.json')), {code:'ENOENT'});
   });
   await t.test("batch approval uses pinned owner key, not ambient key; governance drift holds",async()=>{
    const signed=freeze({...structuredClone(plan),batchId:"attached-fixture-002",

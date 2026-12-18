@@ -114,14 +114,19 @@ async function git(cwd:string,...args:string[]){
  return r.stdout.trim();
 }
 export const SIGNED_BATCH_EXPIRY_BUFFER_SECONDS=1800;
+/** Additional signing-to-native-admission margin; does not enlarge the signed execution window. */
+export const SIGNED_BATCH_HANDOFF_MARGIN_SECONDS=300;
+export function approvalCoversBatchWindow(maxDurationSeconds:number,expiresAt:string,startedAt:string):boolean{
+ const expiry=Date.parse(expiresAt),start=Date.parse(startedAt);
+ return Number.isSafeInteger(maxDurationSeconds)&&maxDurationSeconds>0&&Number.isFinite(expiry)&&Number.isFinite(start)&&expiry>start+(maxDurationSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000;
+}
 export function createOwnerApprovalExpiry(maxDurationSeconds:number,nowMs:number,expiryBufferSeconds?:number,explicitExpiresAt?:string){
  if(!Number.isSafeInteger(maxDurationSeconds)||maxDurationSeconds<=0||!Number.isFinite(nowMs))throw Error('OWNER_APPROVAL_DURATION_INVALID');
  if(expiryBufferSeconds!==undefined&&(!Number.isSafeInteger(expiryBufferSeconds)||expiryBufferSeconds<SIGNED_BATCH_EXPIRY_BUFFER_SECONDS))throw Error('OWNER_APPROVAL_EXPIRY_BUFFER_TOO_SHORT');
  if(expiryBufferSeconds!==undefined&&explicitExpiresAt!==undefined)throw Error('OWNER_SIGN_EXPIRY_ARGUMENTS_CONFLICT');
  const expiresAt=expiryBufferSeconds===undefined?explicitExpiresAt:
-  new Date(nowMs+(maxDurationSeconds+expiryBufferSeconds)*1000+1000).toISOString();
- if(!expiresAt||!Number.isFinite(Date.parse(expiresAt))||
-    Date.parse(expiresAt)<=nowMs+(maxDurationSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000)
+  new Date(nowMs+(maxDurationSeconds+expiryBufferSeconds+SIGNED_BATCH_HANDOFF_MARGIN_SECONDS)*1000+1000).toISOString();
+ if(!expiresAt||!approvalCoversBatchWindow(maxDurationSeconds,expiresAt,new Date(nowMs).toISOString()))
   throw Error('OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW_AND_STARTUP_BUFFER');
  return expiresAt;
 }
@@ -142,8 +147,7 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
   if(r.schema!=='GACM_SIGNED_BATCH_APPROVAL_V1'||r.status!=='APPROVED'||r.batchId!==p.batchId||
     r.authorityId!==p.approval.authorityRecord||r.approverId!==p.approval.approverId||
     r.frozenDigest!==digest||typeof r.expiresAt!=='string'||
-    !Number.isFinite(Date.parse(r.expiresAt))||
-    Date.parse(r.expiresAt)<=Date.parse(batchStartedAt||new Date().toISOString())+(p.maxDurationSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000||
+    !approvalCoversBatchWindow(p.maxDurationSeconds,r.expiresAt,batchStartedAt||new Date().toISOString())||
     typeof r.signature!=='string')return {status:'HOLD' as const,authorityId:'',digest:''};
   const {signature,...signed}=r;
   if(!verifySig(null,Buffer.from(canonical(signed)),createPublicKey(key),Buffer.from(signature,'base64')))
@@ -1237,21 +1241,24 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   const prior=await loadBoundBatchState(plan.project,plan.batchId);
   if(prior&&prior.frozenDigest!==frozenDigest(plan))throw Error('BATCH_IDENTITY_OR_CONTRACT_DRIFT');
   if(!prior&&await proofPathExists(proof))throw Error('EXISTING_BATCH_PROOF_WITHOUT_STATE_HOLD');
-  const approved=await verifyBatchApproval(plan,frozenDigest(plan),prior?.startedAt);
-  if(approved.status==='PASS'&&(!prior||prior.executionCount===0)){
+  const digest=frozenDigest(plan);
+  const approved=await verifyBatchApproval(plan,digest,prior?.startedAt);
+  const admitted=(a:Awaited<ReturnType<typeof verifyBatchApproval>>)=>a.status==='PASS'&&a.digest===digest&&a.authorityId===plan.approval.authorityRecord;
+  // A rejected initial signature is not a dispatch. Do not consume a batch identity or create terminal product proof.
+  if(!prior&&!admitted(approved))throw Error('FRESH_BATCH_APPROVAL_MISSING_STALE_OR_UNTRUSTED_NO_PROOF');
+  if(admitted(approved)&&(!prior||prior.executionCount===0)){
    const trustedRoot=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
    if(!trustedRoot)throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
    if(plan.standingAuthority)await qualifyStandingLaunch(plan,trustedRoot);
    else await assertRegisteredLaunchChecklist(plan,trustedRoot);
   }
-  if(options.freshOnly){
-   if(await proofPathExists(proof))throw Error('SCHEDULER_EXISTING_BATCH_PROOF');
-   const digest=frozenDigest(plan),approval=await verifyBatchApproval(plan,digest);
-   if(approval.status!=='PASS'||approval.digest!==digest||approval.authorityId!==plan.approval.authorityRecord)throw Error('SCHEDULER_AUTHORITY_CHANGED_BEFORE_DISPATCH');
-  }
+  if(options.freshOnly&&await proofPathExists(proof))throw Error('SCHEDULER_EXISTING_BATCH_PROOF');
+  // Final authorization follows executable readiness, under the same lock. Freeze exactly this UTC instant for the coordinator's deadline and signature checks.
+  const initialStartedAt=prior?undefined:new Date().toISOString();
+  const finalApproval=await verifyBatchApproval(plan,digest,prior?.startedAt??initialStartedAt);
+  if(!prior&&!admitted(finalApproval))throw Error(options.freshOnly?'SCHEDULER_AUTHORITY_CHANGED_BEFORE_DISPATCH':'FRESH_BATCH_APPROVAL_CHANGED_BEFORE_DISPATCH_NO_PROOF');
   if(plan.businessDispatch!==undefined||dispatchAssertion!==undefined){
-   const approval=await verifyBatchApproval(plan,frozenDigest(plan));
-   if(approval.status!=='PASS'||approval.authorityId!==plan.approval.authorityRecord)throw Error('BATCH_HUMAN_APPROVAL_NOT_VERIFIED');
+   if(!admitted(finalApproval))throw Error('BATCH_HUMAN_APPROVAL_NOT_VERIFIED');
    await consumeBusinessTicket(plan,dispatchAssertion,await configuredBusinessTransport());
   }
   if(plan.standingAuthority){
@@ -1266,7 +1273,7 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   if(current===null)await writeFile(planFile,body,{flag:'wx'});
   const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
   const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
-  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery});}
+  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery,initialStartedAt});}
   finally{await adapter.closeDependencyCache();}
  }finally{await release();}
 }

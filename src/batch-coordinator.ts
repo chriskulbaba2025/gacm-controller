@@ -296,15 +296,16 @@ export class BatchCoordinator {
     return this.now().getTime()-Date.parse(state.startedAt)>=plan.maxDurationSeconds*1000;
   }
   /** `confirmRecovery`: operator's exact failure-class token asserting a blocked cause was corrected (Charter E). */
-  async run(plan:BatchPlan,options:{confirmRecovery?:string}={}):Promise<BatchState>{
+  async run(plan:BatchPlan,options:{confirmRecovery?:string;initialStartedAt?:string}={}):Promise<BatchState>{
     assertPlan(plan);
     return this.store.withLock(plan.batchId,()=>this.runLocked(plan,options));
   }
-  private async runLocked(plan:BatchPlan,options:{confirmRecovery?:string}={}):Promise<BatchState>{
+  private async runLocked(plan:BatchPlan,options:{confirmRecovery?:string;initialStartedAt?:string}={}):Promise<BatchState>{
     const digest=frozenDigest(plan);
     const prior=await this.store.load(plan.batchId);
+    if(options.initialStartedAt!==undefined){const timestamp=Date.parse(options.initialStartedAt),now=this.now().getTime();if(prior||!Number.isFinite(timestamp)||timestamp>now||now-timestamp>=plan.maxDurationSeconds*1000)throw Error('NATIVE_INITIAL_ADMISSION_CLOCK_INVALID');}
     let s:BatchState=prior??{schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:plan.batchId,frozenDigest:digest,
-      phase:'PENDING',trancheIndex:0,attempts:{},familyAttempts:{},executionCount:0,startedAt:this.now().toISOString(),
+      phase:'PENDING',trancheIndex:0,attempts:{},familyAttempts:{},executionCount:0,startedAt:options.initialStartedAt??this.now().toISOString(),
       reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null,intents:[],outcomes:[]};
     s.reservedSpendUsd??=0;s.actualSpendUsd??=0;
     s.intents??=[];s.outcomes??=[];

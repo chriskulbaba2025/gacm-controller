@@ -24,3 +24,19 @@ test('expiry at preflight admits no dispatch or acceptance',async()=>{
  const state=await new BatchCoordinator(adapters,new JsonBatchStateStore(await mkdtemp(path.join(os.tmpdir(),'gacm-deadline-'))),()=>new Date(now)).run(p);
  assert.equal(state.phase,'HOLD');assert.equal(state.reason,'BATCH_DURATION_LIMIT');assert.equal(dispatches,0);assert.equal(state.accepted.length,0);
 });
+
+test('native admission clock is conserved and cannot be in the future or reused',async()=>{
+ const p=plan(),start=Date.parse('2026-12-18T00:00:00.000Z');let now=start+500,dispatches=0;const approvals:string[]=[];
+ const candidate={workspaceId:'same',sourceSha:p.startSha,changeDigest:'a'.repeat(64),changedPaths:[]};
+ const adapters:BatchAdapters={
+  verifyApproval:async(plan,digest,at)=>{approvals.push(at??'');return {status:'PASS',authorityId:plan.approval.authorityRecord,digest}},
+  preflight:async()=>{now=start+1000},execute:async()=>{dispatches++;return {runId:'run',candidate,model:p.model,effort:p.reasoningEffort,status:'EXECUTED'}},
+  verifyCandidateScope:async()=>{},verify:async()=>{throw Error('must not verify')},revalidateAccepted:async()=>{throw Error('must not revalidate')}
+ };
+ const store=new JsonBatchStateStore(await mkdtemp(path.join(os.tmpdir(),'gacm-native-clock-')));
+ const coordinator=new BatchCoordinator(adapters,store,()=>new Date(now));
+ await assert.rejects(coordinator.run(p,{initialStartedAt:new Date(now+1).toISOString()}),/NATIVE_INITIAL_ADMISSION_CLOCK_INVALID/);assert.equal(await store.load(p.batchId),null);
+ const admittedAt=new Date(start).toISOString();const result=await coordinator.run(p,{initialStartedAt:admittedAt});
+ assert.equal(result.startedAt,admittedAt);assert.equal(result.reason,'BATCH_DURATION_LIMIT');assert.equal(dispatches,0);assert.ok(approvals.length>0&&approvals.every(x=>x===admittedAt));
+ await assert.rejects(coordinator.run(p,{initialStartedAt:new Date(now).toISOString()}),/NATIVE_INITIAL_ADMISSION_CLOCK_INVALID/);assert.equal((await store.load(p.batchId))?.startedAt,admittedAt);
+});

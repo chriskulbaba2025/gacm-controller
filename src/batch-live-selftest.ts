@@ -151,11 +151,14 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
   await live.closeDependencyCache();
  }
  assert.equal((await readdir(heldProof)).filter(x=>x.startsWith('verifier-authority-hold-')).length,4);
- const {createOwnerApprovalExpiry,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS}=await import('./batch-live.js');
+ const {createOwnerApprovalExpiry,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS,SIGNED_BATCH_HANDOFF_MARGIN_SECONDS,approvalCoversBatchWindow}=await import('./batch-live.js');
  const fixedNow=Date.now(),windowSeconds=plan.maxDurationSeconds;
  const buffered=createOwnerApprovalExpiry(windowSeconds,fixedNow,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS);
  assert.ok(Date.parse(buffered)>fixedNow+(windowSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000,
   'computed approval must outlive full execution duration plus 30-minute signing/startup buffer');
+ assert.equal(approvalCoversBatchWindow(windowSeconds,buffered,new Date(fixedNow+SIGNED_BATCH_HANDOFF_MARGIN_SECONDS*1000).toISOString()),true,'computed handoff margin tolerates actual delayed launch');
+ assert.equal(approvalCoversBatchWindow(windowSeconds,buffered,new Date(fixedNow+SIGNED_BATCH_HANDOFF_MARGIN_SECONDS*1000+1000).toISOString()),false,'mandatory expiry boundary remains strict');
+ assert.equal(approvalCoversBatchWindow(windowSeconds,buffered,'bad-time'),false);
  assert.throws(()=>createOwnerApprovalExpiry(windowSeconds,fixedNow,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS-1),
   /OWNER_APPROVAL_EXPIRY_BUFFER_TOO_SHORT/);
  assert.throws(()=>createOwnerApprovalExpiry(windowSeconds,fixedNow,undefined,
@@ -168,6 +171,8 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...shortLived,signature:shortSignature}));
  assert.equal((await verifyBatchApproval(plan as any,plan.approval.frozenDigest,new Date().toISOString())).status,'HOLD',
   'approval expiring inside the cumulative window must be rejected');
+ await assert.rejects(runApprovedBatch(plan as any),/FRESH_BATCH_APPROVAL_MISSING_STALE_OR_UNTRUSTED_NO_PROOF/);
+ await assert.rejects(readFile(path.join(proof,'BATCH-'+plan.batchId,'frozen-plan.json')), {code:'ENOENT'});
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...record,signature}));
  const state=await runApprovedBatch(plan as any,undefined,{freshOnly:true});
  assert.equal(state.phase,'COMPLETE',state.reason || 'NO_REASON');
