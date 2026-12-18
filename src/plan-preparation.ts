@@ -9,6 +9,7 @@ import {assertExecutableLaunchChecklist,LAUNCH_PROBES,type ExecutableLaunchCheck
 export const READINESS_GATE_NAMES=['exact source authority','immutable independent verifier','no privileged candidate regression','adequate real integration acceptance coverage','bounded safe recovery','feasible execution budget','unchanged authorizations','separate genuine native post-candidate qualification before activation'] as const;
 const h=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const json=(v:unknown)=>JSON.stringify(v,null,2)+'\n';
+const safePreparationId=(id:string,min:number)=>typeof id==='string'&&id.length>=min&&id.length<=120&&/^[A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$/.test(id)&&!/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(id);
 const string={type:'string'};
 const choices=(...v:string[])=>({type:'string',enum:v});
 const object=(properties:Record<string,unknown>)=>({type:'object',additionalProperties:false,properties,required:Object.keys(properties)});
@@ -19,13 +20,15 @@ export function buildReviewOutputSchema(plan:BatchPlan){
 export function buildNativePreparation(draft:BatchPlan,verifier:ExecutableLaunchChecklist['verifier'],timeoutSeconds:number){
  const launchChecklist:ExecutableLaunchChecklist={schema:'GACM_EXECUTABLE_LAUNCH_CHECKLIST_V1',verifier,timeoutSeconds,requiredProbes:[...LAUNCH_PROBES]};
  assertExecutableLaunchChecklist(launchChecklist);
+ const minimumScore=draft.readinessProtocol?.minimumIndependentScore??97;
+ if(!Number.isSafeInteger(minimumScore)||minimumScore<97||minimumScore>100)throw Error('PREPARATION_SCORE_INVALID');
  const policy={schema:'GACM_DESIGN_READINESS_PROTOCOL_V1',launchChecklist};
  const policyBytes=json(policy);
  const plan:BatchPlan=structuredClone(draft);
  plan.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
  if(!/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId))throw Error('PREPARATION_BATCH_ID_INVALID');
  if(plan.approval.authorityRecord!==plan.batchId)throw Error('PREPARATION_APPROVAL_IDENTITY_MISMATCH');
- plan.readinessProtocol={schema:policy.schema,policyDigest:h(policyBytes),policyPath:'contracts/'+plan.batchId+'-readiness/policy.json',receiptPath:'plans/'+plan.batchId+'.readiness.json',minimumIndependentScore:97};
+ plan.readinessProtocol={schema:policy.schema,policyDigest:h(policyBytes),policyPath:'contracts/'+plan.batchId+'-readiness/policy.json',receiptPath:'plans/'+plan.batchId+'.readiness.json',minimumIndependentScore:minimumScore};
  plan.approval.frozenDigest=frozenDigest(plan);assertPlan(plan);
  const schema=buildReviewOutputSchema(plan);
  return {plan,planBytes:json(plan),policyBytes,reviewSchemaBytes:json(schema),planDigest:plan.approval.frozenDigest,policyDigest:plan.readinessProtocol.policyDigest};
@@ -49,4 +52,73 @@ export function manifestForPreparedFiles(plan:BatchPlan,files:ReadonlyArray<{pat
  assertNativePreparation(plan,files.find(f=>path.resolve(f.path)===policy.path)!.bytes.toString(),files.find(f=>path.resolve(f.path)===schema.path)!.bytes.toString());
  for(const t of plan.tranches)for(const [folder,want] of [['contracts',t.verificationContractDigest],['recipes',t.executionRecipeDigest]]){const ref=need(folder+'/'+t.id+'.json');const raw=files.find(f=>path.resolve(f.path)===ref.path)!.bytes;if(h(canonical(JSON.parse(raw.toString())))!==want)throw Error('PREPARATION_TRANCHE_DIGEST_DRIFT:'+t.id);}
  return {schema:'GACM_REGISTERED_READINESS_ARTIFACTS_V1',batchId:plan.batchId,planDigest:frozenDigest(plan),files:refs};
+}
+
+
+/** Stage strictly unsigned preparation artifacts for the existing protected registration
+ * boundary. No authority, approval, readiness receipt, model, or runtime state is written. */
+export async function stageNativePreparation(inputDirectory:string,outputDirectory:string,authorityRoot:string){
+ const {lstat,mkdtemp,mkdir,readFile,rename,rm,writeFile}=await import('node:fs/promises');
+ const {physicalReadinessPath}=await import('./operational-readiness.js');
+ const {assertObjectiveBudget}=await import('./objective-budget.js');
+ const key=(v:string)=>process.platform==='win32'?path.resolve(v).toLowerCase():path.resolve(v);
+ const contains=(a:string,b:string)=>key(a)===key(b)||key(b).startsWith(key(a)+path.sep);
+ const exact=async(v:string,kind:'file'|'directory')=>{
+  if(!path.isAbsolute(v)||key(await physicalReadinessPath(v))!==key(v))throw Error('PREPARATION_PHYSICAL_PATH_DENIED');
+  const s=await lstat(v);if(s.isSymbolicLink()||(kind==='file'?!s.isFile():!s.isDirectory()))throw Error('PREPARATION_PHYSICAL_PATH_DENIED');
+  return v;
+ };
+ const absent=async(v:string)=>{try{await lstat(v);throw Error('PREPARATION_EXISTING_IDENTITY:'+path.basename(v));}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}};
+ const root=await exact(authorityRoot,'directory'),input=await exact(inputDirectory,'directory');
+ for(const rel of ['plans','approvals','proof','contracts','recipes'])await exact(path.join(root,rel),'directory');
+ if(!path.isAbsolute(outputDirectory))throw Error('PREPARATION_OUTPUT_PATH_NOT_ABSOLUTE');
+ const output=path.resolve(outputDirectory),parent=await exact(path.dirname(output),'directory');
+ if(contains(root,output)||contains(output,root)||contains(input,output)||contains(output,input))throw Error('PREPARATION_OUTPUT_SCOPE_DENIED');
+ await absent(output);
+ const read=async(rel:string)=>readFile(await exact(path.join(input,rel),'file'));
+ const draft=JSON.parse((await read('draft-plan.json')).toString('utf8')) as BatchPlan;
+ if(!draft.projectAttachmentDigest||draft.standingAuthority||draft.businessDispatch||!draft.existingWorkspace||!draft.originalObjective?.trim()||!draft.requiredCriteria?.length||draft.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1')throw Error('CANONICAL_PREPARATION_ATTACHED_SCOPE_REQUIRED');
+ assertObjectiveBudget(draft);
+ if(!safePreparationId(draft.batchId,3))throw Error('PREPARATION_BATCH_ID_INVALID');
+ for(const rel of ['plans/'+draft.batchId+'.json','plans/'+draft.batchId+'.readiness.json','plans/'+draft.batchId+'.launch-checklist.json','approvals/'+draft.batchId+'.json','proof/BATCH-'+draft.batchId])await absent(path.join(root,rel));
+ const settings=JSON.parse((await read('preparation-settings.json')).toString('utf8'));
+ if(!settings||Object.keys(settings).sort().join(',')!=='timeoutSeconds')throw Error('PREPARATION_SETTINGS_INVALID');
+ const verifierRel='contracts/'+draft.batchId+'-readiness/launch-verifier.mjs';
+ const verifierBytes=await read('launch-verifier.mjs');
+ const prepared=buildNativePreparation(draft,{path:path.join(root,verifierRel),sha256:h(verifierBytes)},settings.timeoutSeconds);
+ const files=new Map<string,Buffer|string>([
+  ['plans/'+prepared.plan.batchId+'.json',prepared.planBytes],
+  [prepared.plan.readinessProtocol!.policyPath,prepared.policyBytes],
+  ['contracts/'+prepared.plan.batchId+'-readiness/review-schema.json',prepared.reviewSchemaBytes],
+  [verifierRel,verifierBytes]
+ ]);
+ for(const t of prepared.plan.tranches){
+  if(!safePreparationId(t.id,1))throw Error('PREPARATION_TRANCHE_IDENTITY_INVALID');
+  for(const folder of ['contracts','recipes']){
+   const rel=folder+'/'+t.id+'.json',bytes=await read(rel);
+   if(files.has(rel))throw Error('PREPARATION_ARTIFACT_COLLISION');
+   if(folder==='contracts'){
+    const c=JSON.parse(bytes.toString('utf8'));
+    if(c.schema!=='GACM_BATCH_VERIFIER_V1'||!Array.isArray(c.checks)||!c.checks.length||c.checks.some((x: {inputFiles?:unknown[]})=>!Array.isArray(x.inputFiles)||!x.inputFiles.length))throw Error('PREPARATION_REVIEWED_VERIFIER_INPUTS_REQUIRED');
+   }
+   files.set(rel,bytes);
+  }
+ }
+ for(const [rel,bytes] of files){
+  const target=path.join(root,rel);
+  try{
+   await lstat(target);
+   const existing=await readFile(await exact(target,'file'));
+   if(h(existing)!==h(bytes))throw Error('PREPARATION_REGISTERED_ARTIFACT_CONFLICT:'+rel);
+  }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
+ }
+ const manifest=manifestForPreparedFiles(prepared.plan,[...files].map(([rel,bytes])=>({path:path.join(root,rel),bytes})),root);
+ const receipt={schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1',status:'STAGED_NOT_REGISTERED',batchId:prepared.plan.batchId,project:prepared.plan.project,planDigest:prepared.planDigest,policyDigest:prepared.policyDigest,authorityRoot:root,files:manifest.files,approvalCreated:false,readinessReceiptCreated:false,executionAuthorized:false,modelDispatched:false,providerCalls:0};
+ const temporary=await mkdtemp(path.join(parent,'.charter-prepared-'));
+ try{
+  for(const [rel,bytes] of files){const target=path.join(temporary,rel);await mkdir(path.dirname(target),{recursive:true});await writeFile(target,bytes,{flag:'wx'});}
+  await writeFile(path.join(temporary,'PREPARATION-RECEIPT.json'),json(receipt),{flag:'wx'});
+  await absent(output);await rename(temporary,output);
+ }catch(e){await rm(temporary,{recursive:true,force:true});throw e;}
+ return receipt;
 }

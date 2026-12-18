@@ -6,6 +6,7 @@ param([Parameter(Mandatory=$true)][string]$Plan,[ValidatePattern('^[A-Z_]{3,60}$
 $ErrorActionPreference='Stop'
 $Authority=Join-Path 'C:\ProgramData' 'OmnipresenceCharter\Authority'
 $Controller=Join-Path $Authority 'runtime\controller'
+if(!(Test-Path -LiteralPath $Authority -PathType Container) -or !(Test-Path -LiteralPath $Controller -PathType Container)){throw 'PROTECTED_AUTHORITY_UNAVAILABLE_NO_EXECUTION'}
 if((Resolve-Path (Split-Path $PSScriptRoot -Parent)).Path -ne (Resolve-Path $Controller).Path){
  throw 'RUN_ONLY_FROM_INSTALLED_PROTECTED_CONTROLLER'
 }
@@ -14,6 +15,7 @@ $Plan=(Resolve-Path -LiteralPath $Plan).Path
 $planDir=(Resolve-Path -LiteralPath (Join-Path $Authority 'plans')).Path
 if((Split-Path $Plan -Parent) -ne $planDir){throw 'REGISTERED_PLAN_REQUIRED'}
 $p=Get-Content -LiteralPath $Plan -Raw|ConvertFrom-Json
+if((Split-Path $Plan -Leaf) -cne ($p.batchId+'.json')){throw 'REGISTERED_PLAN_FILENAME_IDENTITY_MISMATCH'}
 if($p.project -notmatch '^[a-z][a-z0-9-]{2,63}$' -or $p.batchId -notmatch '^[A-Za-z0-9._-]{3,120}$' -or $p.projectAttachmentDigest -notmatch '^[a-f0-9]{64}$' -or $p.maxProviderSpendUsd -ne 0 -or $p.businessDispatch -or $p.standingAuthority){throw 'SIGNED_LOCAL_ATTACHED_BATCH_REQUIRED'}
 if($p.approval.authorityRecord -notmatch '^[A-Za-z0-9._-]{1,120}$'){throw 'INVALID_APPROVAL_IDENTITY'}
 $approval=Join-Path $Authority ('approvals\'+$p.approval.authorityRecord+'.json')

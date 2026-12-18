@@ -24,6 +24,7 @@
     "executor:recovery:selftest": "tsx --test src/executor-recovery-selftest.ts",
     "instruction:contract:selftest": "tsx --test src/instruction-contract-selftest.ts",
     "verifier:integrity:selftest": "tsx --test src/verifier-integrity-selftest.ts",
+    "batch:prepare": "tsx src/batch-cli.ts prepare",
     "batch:run": "tsx src/batch-cli.ts run",
     "batch:status": "tsx src/batch-cli.ts status",
     "project:attach": "tsx scripts/owner-attach-project.ts",

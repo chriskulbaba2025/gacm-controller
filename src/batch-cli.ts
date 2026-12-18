@@ -28,6 +28,13 @@ export async function inspectContinuation(plan:BatchPlan,confirmRecovery?:string
 
 async function main(){
  const [verb,arg1,arg2]=process.argv.slice(2);
+ if(verb==='prepare'){
+  const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+  if(!arg1||!arg2||process.argv.length!==5||!root)throw Error('Usage: batch:prepare -- <absolute-input-directory> <new-absolute-output-directory> with trusted authority root configured');
+  const {stageNativePreparation}=await import('./plan-preparation.js');
+  process.stdout.write(JSON.stringify(await stageNativePreparation(arg1,arg2,root),null,2)+'\n');
+  return;
+ }
  if(verb==='run'){
   // Usage: run <absolute-plan.json> [--confirm-recovery <CLASS>]  (Charter E: governed recovery)
   const args=process.argv.slice(4),progress=args.includes("--progress");

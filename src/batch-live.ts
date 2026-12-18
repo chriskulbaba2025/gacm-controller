@@ -764,7 +764,9 @@ export class LiveAdapters implements BatchAdapters{
   /** For no-write qualification and acceptance, execute the exact frozen check
   * in the existing protected disposable verifier workspace, not the product tree.
   * Absolute/escaping arguments and unqualified sandbox/dependencies fail closed. */
- private async isolatedIdentityCheck(t:FrozenTranche,c:Check,baseline=false){
+ private async isolatedIdentityCheck(t:FrozenTranche,c:Check,authorize:()=>Promise<{authorityCurrent:boolean;actionAuthorized:boolean}>,baseline=false){
+  const admitted=await authorize();
+  if(!admitted.authorityCurrent||!admitted.actionAuthorized)throw Error('ISOLATED_CHECK_AUTHORITY_OR_ACTION_DENIED:'+c.id);
   await verifyExternalInputs([c]);
   if(!c.inputFiles?.length)throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED:'+c.id);
   await assertDeclaredNpmInputs(this.worktree,c);
@@ -784,7 +786,9 @@ export class LiveAdapters implements BatchAdapters{
   if(!result.receipt||!['PASS','FAIL'].includes(result.status))throw Error('ISOLATED_CHECK_HOLD:'+c.id+':'+result.status+':'+result.reason+':'+(result.receipt??'NO_RECEIPT'));
   const raw=await readFile(result.receipt),record=JSON.parse(raw.toString('utf8'));
   const evidence=String(record.stdout)+'\n'+String(record.stderr);
-  const classification=classifyVerifierFailure({exitCode:record.termination?null:record.code,termination:record.termination??undefined,candidateBefore:before.digest,candidateAfter:(await snapshot(this.worktree,this.plan.startSha)).digest,receipt:{checkId:c.id,candidate:before.digest,after:before.digest,code:record.code,termination:record.termination,stdout:record.stdout,stderr:record.stderr},controls:{verifierIdentity:eq(record.check,c),contractIdentity:sha(canonical(await this.contract(t)))===t.verificationContractDigest,authorityCurrent:true,actionAuthorized:true,budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!record.termination,receiptIntegrity:record.schema==='GACM_FROZEN_VERIFIER_CONTROL_V1'&&record.restored===true&&record.isolated===true&&record.candidate===before.digest}});
+  const current=await authorize();
+  if(!current.authorityCurrent||!current.actionAuthorized)throw Error('ISOLATED_CHECK_AUTHORITY_OR_ACTION_DRIFT:'+c.id+':'+result.receipt);
+  const classification=classifyVerifierFailure({exitCode:record.termination?null:record.code,termination:record.termination??undefined,candidateBefore:before.digest,candidateAfter:(await snapshot(this.worktree,this.plan.startSha)).digest,receipt:{checkId:c.id,candidate:before.digest,after:before.digest,code:record.code,termination:record.termination,stdout:record.stdout,stderr:record.stderr},controls:{verifierIdentity:eq(record.check,c),contractIdentity:sha(canonical(await this.contract(t)))===t.verificationContractDigest,authorityCurrent:admitted.authorityCurrent&&current.authorityCurrent,actionAuthorized:admitted.actionAuthorized&&current.actionAuthorized,budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!record.termination,receiptIntegrity:record.schema==='GACM_FROZEN_VERIFIER_CONTROL_V1'&&record.restored===true&&record.isolated===true&&record.candidate===before.digest}});
   if(result.status==='FAIL'&&classification!=='PRODUCT_DEFECT')throw Error('ISOLATED_CHECK_NON_PRODUCT_FAILURE:'+c.id+':'+classification+':'+result.receipt);
   const expected=c.baselineExpectation;
   if(baseline){
@@ -797,7 +801,7 @@ export class LiveAdapters implements BatchAdapters{
   if(!baseline&&result.status==='FAIL'&&!confirmedProduct)throw Error('ISOLATED_CHECK_UNKNOWN_CAUSE:'+c.id+':'+result.receipt);
   return {tranche:t.id,check:c.id,status:result.status,contractDigest:t.verificationContractDigest,receipt:{path:result.receipt,sha256:sha(raw)},reason:result.status==='FAIL'?verifierFailureDetail(record.stdout,record.stderr,result.receipt):''};
  }
- async qualifyDeterministicBaseline(){
+ async qualifyDeterministicBaseline(authorize:(t:FrozenTranche)=>Promise<{authorityCurrent:boolean;actionAuthorized:boolean}>){
   if(this.plan.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1')throw Error('NATIVE_BASELINE_NOT_AUTHORIZED');
   const expected=this.plan.existingWorkspace!.initialCandidateDigest;
   const results:unknown[]=[],failures:string[]=[];
@@ -806,7 +810,7 @@ export class LiveAdapters implements BatchAdapters{
    for(const c of contract.checks){
     const before=await snapshot(this.worktree,this.plan.startSha);
     if(before.digest!==expected)throw Error('DETERMINISTIC_BASELINE_UNSAFE_CANDIDATE_DRIFT');
-    try{results.push(await this.isolatedIdentityCheck(t,c,true));}
+    try{results.push(await this.isolatedIdentityCheck(t,c,()=>authorize(t),true));}
     catch(e){const reason=e instanceof Error?e.message:String(e);failures.push(t.id+':'+c.id+':'+reason);results.push({tranche:t.id,check:c.id,status:'HOLD',reason});}
     if((await snapshot(this.worktree,this.plan.startSha)).digest!==expected)throw Error('DETERMINISTIC_BASELINE_UNSAFE_CANDIDATE_DRIFT');
    }
@@ -846,7 +850,12 @@ export class LiveAdapters implements BatchAdapters{
    if(this.plan.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);
    if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,this.plan.startSha,c);
    if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
-    try{const isolated=await this.isolatedIdentityCheck(t,c);refs.push(isolated.receipt.path);if(isolated.status==='FAIL')return {status:'FAIL' as const,refs,reason:c.id+':'+isolated.reason,family:'PRODUCT_DEFECT:'+c.id};continue;}
+    try{const isolated=await this.isolatedIdentityCheck(t,c,async()=>{
+      const a=await readCanonicalAuthority(this.authorityPath),signed=await verifyBatchApproval(this.plan,frozenDigest(this.plan),this.batchStartedAt);
+      const remote=await git(this.worktree,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+      return {authorityCurrent:!!this.authority&&a.digest===this.authority.digest&&a.commit===this.plan.governanceCommit&&remote.split(/\s+/)[0]===a.commit&&signed.status==='PASS'&&signed.digest===frozenDigest(this.plan)&&signed.authorityId===this.plan.approval.authorityRecord,
+       actionAuthorized:actionAuthorized&&this.plan.tranches.some(x=>x.id===t.id&&x.verificationContractDigest===t.verificationContractDigest)};
+     });refs.push(isolated.receipt.path);if(isolated.status==='FAIL')return {status:'FAIL' as const,refs,reason:c.id+':'+isolated.reason,family:'PRODUCT_DEFECT:'+c.id};continue;}
     catch(e){const reason=e instanceof Error?e.message:String(e);const ref=path.join(this.proof,'identity-check-hold-'+t.id+'-'+c.id+'-'+randomUUID()+'.json');await writeFile(ref,JSON.stringify({status:'HOLD',reason,candidate:this.plan.existingWorkspace!.initialCandidateDigest,contract:t.verificationContractDigest})+'\n',{flag:'wx'});return {status:'HOLD' as const,refs:[...refs,ref],reason,family:'DETERMINISTIC_CHECK_HOLD'};}
    }
    const before=await snapshot(this.worktree,this.plan.startSha);
@@ -1141,7 +1150,11 @@ export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
   await adapter.preflight(p,state,true);
   // Recheck live environment even when the prior exact baseline probe is reusable.
   if(await proofPathExists(receiptFile)){await readLaunchChecklistReceipt(p,resolvedRoot,ctx);return {release,recheck:()=>assertRegisteredLaunchChecklist(p,resolvedRoot)};}
-  const nativeClosure=p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'?await adapter.qualifyDeterministicBaseline():undefined;
+  const nativeClosure=p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'?await adapter.qualifyDeterministicBaseline(async t=>{
+   const current=await launchContext(p,resolvedRoot);
+   return {authorityCurrent:current.controllerSha===ctx.controllerSha&&current.authorityDigest===ctx.authorityDigest&&current.info.artifactManifestSha256===ctx.info.artifactManifestSha256&&current.candidate.digest===ctx.candidate.digest,
+    actionAuthorized:!!p.projectAttachmentDigest&&!p.standingAuthority&&!p.businessDispatch&&p.permitsProductionMutation===false&&p.permitsPushMergeDeployPublish===false&&p.permitsSubagents===false&&p.maxProviderSpendUsd===0&&p.tranches.some(x=>x.id===t.id&&x.verificationContractDigest===t.verificationContractDigest)&&!await proofPathExists(batchProofLocation(p.project,p.batchId).proofDirectory)&&!await proofPathExists(path.join(resolvedRoot,'approvals',p.approval.authorityRecord+'.json'))};
+  }):undefined;
   const spec=ctx.info.checklist,workspace=p.existingWorkspace!.workspacePath,before=await snapshot(workspace,p.startSha),environment=await launchEnvironment(p);
   if(before.digest!==ctx.candidate.digest||sha(await readFile(spec.verifier.path))!==spec.verifier.sha256)throw Error('LAUNCH_BASELINE_OR_VERIFIER_DRIFT');
   const probeEnv=verifierEnvironment();
