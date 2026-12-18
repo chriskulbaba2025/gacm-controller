@@ -30,6 +30,10 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - name: Run every selftest file
+        # Use the runner's full path so Git and Node agree on Windows fixture roots.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: node scripts/ci-selftests.mjs
       - name: Check missing-batch status without a tsx CLI pipe
         run: node --import tsx src/batch-cli.ts status sandbox missing-batch
