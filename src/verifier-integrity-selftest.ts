@@ -379,6 +379,22 @@ test('Windows protected frozen verifier cannot write through dependency junction
    }
   });
   assert.equal(result.status,'PASS',result.reason);assert.equal(await readFile(path.join(root,'node_modules','fixture','sentinel.txt'),'utf8'),'BEFORE');
+  // Exercise a real native sandbox child timeout, not a caller-assigned termination.
+  const timeoutCheck={id:'native-timeout',executable:'node',args:['-e','setTimeout(()=>{},10000)'],timeoutSeconds:1};
+  const timed=await runFrozenVerifierControl(timeoutCheck,[],{root,startSha,proofDir:proof,trancheId:'T2',candidateDigest,digest:async()=>(await snapshot(root,startSha)).digest,
+   run:async()=>{throw Error('unprotected runner must not execute')},
+   protectedRun:async(_c,isolated)=>adapter.protectedFrozenCheck(process.execPath,timeoutCheck.args,isolated,1000,90000)});
+  assert.equal(timed.status,'NOT_RUNNABLE',timed.reason);assert.ok(timed.receipt);
+  const receipt=JSON.parse(await readFile(timed.receipt!,'utf8'));
+  assert.equal(receipt.termination,'TIMEOUT');
+  const {verifiedFrozenVerifierRecovery}=await import('./batch-live.js');
+  const expected={trancheId:'T2',check:timeoutCheck,startSha,candidateBefore:candidateDigest,candidateAfter:(await snapshot(root,startSha)).digest,authorityCurrent:true,actionAuthorized:true,budgetAvailable:true};
+  assert.equal(verifiedFrozenVerifierRecovery(receipt,expected),'TIMEOUT');
+  assert.equal(verifiedFrozenVerifierRecovery(receipt,{...expected,candidateAfter:'0'.repeat(64)}),null);
+  assert.equal(verifiedFrozenVerifierRecovery(receipt,{...expected,authorityCurrent:false}),null);
+  assert.equal(verifiedFrozenVerifierRecovery({...receipt,dependencyChanged:true},expected),null);
+  assert.equal(verifiedFrozenVerifierRecovery({...receipt,termination:'SPAWN_ERROR'},expected),null);
+  assert.equal(verifiedFrozenVerifierRecovery({...receipt,stderr:'FROZEN_SANDBOX_BUDGET_EXHAUSTED'},expected),null);
   await adapter.closeDependencyCache();
  }finally{await rm(root,{recursive:true,force:true});await rm(proof,{recursive:true,force:true});}
 });

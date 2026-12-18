@@ -40,6 +40,21 @@ const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
 function eq(a:unknown,b:unknown){return canonical(a)===canonical(b);}
+/** A protected verifier's real termination is retryable only when exact receipt,
+ * immutable check, candidate, authority, budget and dependency controls agree. */
+export function verifiedFrozenVerifierRecovery(record:any,expected:{trancheId:string;check:unknown;startSha:string;candidateBefore:string;candidateAfter:string;authorityCurrent:boolean;actionAuthorized:boolean;budgetAvailable:boolean}):'TIMEOUT'|'SIGNAL'|null{
+ if(!record||record.schema!=='GACM_FROZEN_VERIFIER_CONTROL_V1'||record.status!=='NOT_RUNNABLE'||record.restored!==true||record.isolated!==true||
+    record.trancheId!==expected.trancheId||!eq(record.check,expected.check)||record.baselineSha!==expected.startSha||
+    record.candidate!==expected.candidateBefore||expected.candidateBefore!==expected.candidateAfter||
+    !expected.authorityCurrent||!expected.actionAuthorized||!expected.budgetAvailable||record.dependencyChanged!==false||
+    !Number.isSafeInteger(record.code)||typeof record.stdout!=='string'||typeof record.stderr!=='string'||
+    /FROZEN_(?:SANDBOX|DEPENDENCY)_/.test(record.stderr)||
+    (record.termination!=='TIMEOUT'&&record.termination!=='SIGNAL'))return null;
+ return record.termination;
+}
+class ProtectedVerifierInterrupted extends Error{
+ constructor(readonly termination:'TIMEOUT'|'SIGNAL',readonly receipt:string,readonly candidateDigest:string,reason:string){super(reason);}
+}
 /** A durable usage event is identified by the already-persisted coordinator operation.
  * Re-entering that exact event is safe; any differing existing receipt is evidence
  * of a conflicting effect or tampering and must never be replaced. */
@@ -783,11 +798,16 @@ export class LiveAdapters implements BatchAdapters{
    protectedRun:(_check,isolatedRoot)=>this.protectedFrozenCheck(exe,args,isolatedRoot,c.timeoutSeconds*1000,ms),
    run:async()=>{throw Error('UNPROTECTED_VERIFIER_FORBIDDEN');}});
   await verifyExternalInputs([c]);
-  if(!result.receipt||!['PASS','FAIL'].includes(result.status))throw Error('ISOLATED_CHECK_HOLD:'+c.id+':'+result.status+':'+result.reason+':'+(result.receipt??'NO_RECEIPT'));
+  if(!result.receipt)throw Error('ISOLATED_CHECK_HOLD:'+c.id+':'+result.status+':'+result.reason+':NO_RECEIPT');
   const raw=await readFile(result.receipt),record=JSON.parse(raw.toString('utf8'));
   const evidence=String(record.stdout)+'\n'+String(record.stderr);
   const current=await authorize();
   if(!current.authorityCurrent||!current.actionAuthorized)throw Error('ISOLATED_CHECK_AUTHORITY_OR_ACTION_DRIFT:'+c.id+':'+result.receipt);
+  if(!['PASS','FAIL'].includes(result.status)){
+   const termination=!baseline&&result.status==='NOT_RUNNABLE'?verifiedFrozenVerifierRecovery(record,{trancheId:t.id,check:c,startSha:this.plan.startSha,candidateBefore:before.digest,candidateAfter:(await snapshot(this.worktree,this.plan.startSha)).digest,authorityCurrent:admitted.authorityCurrent&&current.authorityCurrent,actionAuthorized:admitted.actionAuthorized&&current.actionAuthorized,budgetAvailable:this.remainingBatchMs()>0}):null;
+   if(termination)throw new ProtectedVerifierInterrupted(termination,result.receipt,before.digest,'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+c.id+':'+termination+':'+verifierFailureDetail(record.stdout,record.stderr,result.receipt));
+   throw Error('ISOLATED_CHECK_HOLD:'+c.id+':'+result.status+':'+result.reason+':'+result.receipt);
+  }
   const classification=classifyVerifierFailure({exitCode:record.termination?null:record.code,termination:record.termination??undefined,candidateBefore:before.digest,candidateAfter:(await snapshot(this.worktree,this.plan.startSha)).digest,receipt:{checkId:c.id,candidate:before.digest,after:before.digest,code:record.code,termination:record.termination,stdout:record.stdout,stderr:record.stderr},controls:{verifierIdentity:eq(record.check,c),contractIdentity:sha(canonical(await this.contract(t)))===t.verificationContractDigest,authorityCurrent:admitted.authorityCurrent&&current.authorityCurrent,actionAuthorized:admitted.actionAuthorized&&current.actionAuthorized,budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!record.termination,receiptIntegrity:record.schema==='GACM_FROZEN_VERIFIER_CONTROL_V1'&&record.restored===true&&record.isolated===true&&record.candidate===before.digest}});
   if(result.status==='FAIL'&&classification!=='PRODUCT_DEFECT')throw Error('ISOLATED_CHECK_NON_PRODUCT_FAILURE:'+c.id+':'+classification+':'+result.receipt);
   const expected=c.baselineExpectation;
@@ -856,7 +876,11 @@ export class LiveAdapters implements BatchAdapters{
       return {authorityCurrent:!!this.authority&&a.digest===this.authority.digest&&a.commit===this.plan.governanceCommit&&remote.split(/\s+/)[0]===a.commit&&signed.status==='PASS'&&signed.digest===frozenDigest(this.plan)&&signed.authorityId===this.plan.approval.authorityRecord,
        actionAuthorized:actionAuthorized&&this.plan.tranches.some(x=>x.id===t.id&&x.verificationContractDigest===t.verificationContractDigest)};
      });refs.push(isolated.receipt.path);if(isolated.status==='FAIL')return {status:'FAIL' as const,refs,reason:c.id+':'+isolated.reason,family:'PRODUCT_DEFECT:'+c.id};continue;}
-    catch(e){const reason=e instanceof Error?e.message:String(e);const ref=path.join(this.proof,'identity-check-hold-'+t.id+'-'+c.id+'-'+randomUUID()+'.json');await writeFile(ref,JSON.stringify({status:'HOLD',reason,candidate:this.plan.existingWorkspace!.initialCandidateDigest,contract:t.verificationContractDigest})+'\n',{flag:'wx'});return {status:'HOLD' as const,refs:[...refs,ref],reason,family:'DETERMINISTIC_CHECK_HOLD'};}
+    catch(e){const reason=e instanceof Error?e.message:String(e);const ref=path.join(this.proof,'identity-check-hold-'+t.id+'-'+c.id+'-'+randomUUID()+'.json');
+     const interruption=e instanceof ProtectedVerifierInterrupted?e:undefined;
+     await writeFile(ref,JSON.stringify({status:'HOLD',reason,candidate:interruption?.candidateDigest??(await snapshot(this.worktree,this.plan.startSha)).digest,contract:t.verificationContractDigest,...(interruption?{termination:interruption.termination,receipt:interruption.receipt}:{})})+'\n',{flag:'wx'});
+     return {status:'HOLD' as const,refs:[...refs,...(interruption?[interruption.receipt]:[]),ref],reason,family:interruption?'INFRASTRUCTURE_FAILURE':'DETERMINISTIC_CHECK_HOLD'};
+    }
    }
    const before=await snapshot(this.worktree,this.plan.startSha);
    const exe=process.platform==='win32'&&c.executable==='npm'?process.execPath:c.executable;
