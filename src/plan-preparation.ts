@@ -61,6 +61,7 @@ export async function stageNativePreparation(inputDirectory:string,outputDirecto
  const {lstat,mkdtemp,mkdir,readFile,rename,rm,writeFile}=await import('node:fs/promises');
  const {physicalReadinessPath}=await import('./operational-readiness.js');
  const {assertObjectiveBudget}=await import('./objective-budget.js');
+ const {assertLaunchVerifierIntegrity,assertSignedWorkspaceBaseline}=await import('./batch-live.js');
  const key=(v:string)=>process.platform==='win32'?path.resolve(v).toLowerCase():path.resolve(v);
  const contains=(a:string,b:string)=>key(a)===key(b)||key(b).startsWith(key(a)+path.sep);
  const exact=async(v:string,kind:'file'|'directory')=>{
@@ -113,12 +114,18 @@ export async function stageNativePreparation(inputDirectory:string,outputDirecto
   }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
  }
  const manifest=manifestForPreparedFiles(prepared.plan,[...files].map(([rel,bytes])=>({path:path.join(root,rel),bytes})),root);
- const receipt={schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1',status:'STAGED_NOT_REGISTERED',batchId:prepared.plan.batchId,project:prepared.plan.project,planDigest:prepared.planDigest,policyDigest:prepared.policyDigest,authorityRoot:root,files:manifest.files,approvalCreated:false,readinessReceiptCreated:false,executionAuthorized:false,modelDispatched:false,providerCalls:0};
+ const workspace=await exact(prepared.plan.existingWorkspace!.workspacePath,'directory');
  const temporary=await mkdtemp(path.join(parent,'.charter-prepared-'));
  try{
   for(const [rel,bytes] of files){const target=path.join(temporary,rel);await mkdir(path.dirname(target),{recursive:true});await writeFile(target,bytes,{flag:'wx'});}
+  // Gate the exact staged contract bytes against the frozen candidate before publishing
+  // review artifacts. Reuse native admission; do not run the launch verifier or AI.
+  const initial=await assertSignedWorkspaceBaseline(prepared.plan,{lastCandidate:null},workspace);
+  await assertLaunchVerifierIntegrity(prepared.plan,path.join(temporary,'contracts'),workspace);
+  await assertSignedWorkspaceBaseline(prepared.plan,{lastCandidate:null},workspace);
+  const receipt={schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1',status:'STAGED_NOT_REGISTERED',batchId:prepared.plan.batchId,project:prepared.plan.project,planDigest:prepared.planDigest,policyDigest:prepared.policyDigest,authorityRoot:root,files:manifest.files,verifierIntegrity:{status:'PASS',sourceSha:prepared.plan.startSha,candidateDigest:initial.digest},approvalCreated:false,readinessReceiptCreated:false,executionAuthorized:false,modelDispatched:false,providerCalls:0};
   await writeFile(path.join(temporary,'PREPARATION-RECEIPT.json'),json(receipt),{flag:'wx'});
   await absent(output);await rename(temporary,output);
+  return receipt;
  }catch(e){await rm(temporary,{recursive:true,force:true});throw e;}
- return receipt;
 }
