@@ -1,6 +1,8 @@
 # Native operator entrypoint for already signed, isolated local project batches.
 # This script neither grants authority nor creates a new orchestrator.
-param([Parameter(Mandatory=$true)][string]$Plan)
+# Status-first (Charter G): current native continuation status is obtained before
+# every launch; a consumed, active, complete or unsafe batch is refused here.
+param([Parameter(Mandatory=$true)][string]$Plan,[ValidatePattern('^[A-Z_]{3,60}$')][string]$ConfirmRecovery)
 $ErrorActionPreference='Stop'
 $Authority=Join-Path 'C:\ProgramData' 'OmnipresenceCharter\Authority'
 $Controller=Join-Path $Authority 'runtime\controller'
@@ -33,9 +35,21 @@ foreach($name in $vars.Keys){$old[$name]=[Environment]::GetEnvironmentVariable($
 Push-Location $Controller
 try{
  foreach($name in $vars.Keys){[Environment]::SetEnvironmentVariable($name,$vars[$name],'Process')}
+ $statusArgs=@('--import','tsx','src/batch-cli.ts','continuation',$Plan)
+ if($ConfirmRecovery){$statusArgs+=@('--confirm-recovery',$ConfirmRecovery)}
+ $statusJson=(& node @statusArgs) -join "`n"
+ $statusCode=$LASTEXITCODE
+ Write-Output $statusJson
+ if($statusCode -ne 0){
+  $d=$null;try{$d=$statusJson|ConvertFrom-Json}catch{}
+  if($d){throw "STATUS_FIRST_LAUNCH_REFUSED:$($d.disposition):$($d.nextAction)"}
+  throw "STATUS_FIRST_STATUS_UNAVAILABLE_$statusCode"
+ }
  # Admission, signature, currentness, proof/replay, budget and scope are checked
  # by the existing native runner, not by process-list heuristics.
- node --import tsx src/batch-cli.ts run $Plan
+ $runArgs=@('--import','tsx','src/batch-cli.ts','run',$Plan)
+ if($ConfirmRecovery){$runArgs+=@('--confirm-recovery',$ConfirmRecovery)}
+ & node @runArgs
  $code=$LASTEXITCODE
  if($code -ne 0){throw "SIGNED_PROJECT_BATCH_HOLD_OR_FAIL_$code"}
 }finally{

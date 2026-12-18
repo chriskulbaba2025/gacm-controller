@@ -1,0 +1,19 @@
+# PRYSM CP03 qualification
+
+The protected host runs the registered independent program. The builder uses the elevated workspace sandbox. Each check may list externalInputs as absolute file paths with SHA-256 pins. The controller verifies the pins on the host, then opens absolute file arguments and declared inputs for reading inside the sandbox. Shared paths are probed once. Use explicit declarations for manifests, files loaded by inline programs and other indirect inputs. This does not discover arbitrary runtime imports.
+
+A sandbox access denial after host verification adds CHECK_INDEPENDENT_ONLY for the affected check. The builder receives the check ID and runs the closest workspace test. An absent host file, changed pin, malformed response or other unresolved probe error holds before a builder attempt. No oracle is copied to the workspace. The protected file references remain independent requirements.
+
+For the production-prysm C3.1 correction, use a new attached plan and a three-step frozen recipe. Its independent baseline step binds the check, contract, initial candidate and oracle. The normal pre-sign rehearsal qualifies the expected failure. At native dispatch the controller runs C3.1 again under the signed step after currentness checks, before reserving a builder attempt. Only an unchanged initial candidate and the exact reviewed structured failure with exit 1 qualify. The signed contract pins the canonical JSON digest in expectedFailureSha256. A changed diagnostic is a HOLD for review. A rehearsal cannot serve as dispatch evidence.
+
+The execution receipt carries the digest of the before record. Verification and recovery check that record, the frozen plan and contract, and the same oracle. A successful correction requires changed candidate bytes, an unchanged candidate during verification, exit 0 and a structured C3.1 pass with retained historical controls. The closure verifies the accepted correction again. Invalid evidence cannot authorize further work. Earlier attempts remain spent. Other products do not yet have a general fail-before/pass-after rule.
+
+On Windows, unique private verification directories and denial probes use sibling folders under LOCALAPPDATA/OmnipresenceCharter. The probe verifies outside-write denial and workspace write access. Windows refuses linked scratch parents and scratch inside the system temp tree. Dependencies under writable temp and nested dependency links remain unsupported. The junction applies to isolated original tests. The host verifier continues to use its registered command directly.
+
+Until approved, keep the draft outside authority storage. Reconcile the published and installed identity, obtain fresh independent readiness review and native launch qualification, and request a new owner signature. Preserve earlier evidence, accepted CP01/CP02, the two C3.1 failures and the separate interrupted executor. Never relaunch an old batch from the audit package.
+
+## Temporary failure before a correction
+
+A CP03 failure during native pre-dispatch preparation stops this batch before it records a builder intent or spends an attempt. That HOLD is terminal for the current plan, even for a timeout. Preserve the failed evidence and diagnose the cause. Reconfirm the original candidate and authority, prepare a newly reviewed revision with the same remaining attempt limit, perform fresh admission and obtain a new owner signature. Never relaunch the held ID. Only the existing narrow readiness-receipt recovery rule can resume its own exact eligible stop. A pre-sign rehearsal has no builder authority.
+
+For the controlled C3.1 before and after checks, Node warning output is disabled in the child environment. Actual stderr, malformed results and unexpected diagnostics still fail qualification or hold verification. Ordinary verifier commands and the native launch probe retain their normal warning behavior.

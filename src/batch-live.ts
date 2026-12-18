@@ -1,14 +1,17 @@
 /** GACM opt-in live adapters. Requires signed human approval, verified subscription and exact test contracts. */
-import {createHash,createPublicKey,verify as verifySig} from 'node:crypto';
+import {createHash,createPublicKey,randomUUID,verify as verifySig} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {mkdir,mkdtemp,lstat,readFile,stat,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,lstat,readFile,stat,writeFile,rm,symlink} from 'node:fs/promises';
 import path from 'node:path';
 import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type BatchPlan,type BatchState,
   type ExecutionMode,
   type Candidate,type FrozenTranche,type ExecutionReceipt,type VerificationReceipt} from './batch-coordinator.js';
 import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,executionBusy} from './execution-lock.js';
 import {verifierFailureDetail,classifyVerifierFailure,type VerifierFailureClass} from './verifier-diagnostics.js';
+import {verifierScratch,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierIntegrityReason,assertDeclaredNpmInputs} from './verifier-integrity.js';
+import {DependencySnapshotCache} from './dependency-snapshot.js';
+import {validateContextSources,contextFailureSummary,safeContextPath} from './context-integrity.js';
 import {allowed,scopeChanges,scopeHandoff,verifyChecklistDestinations,normalizeChecklist} from './batch-scope-policy.js';
 import {ActionGate,recipeDigest,validateRecipe,type Recipe} from './batch-action-gate.js';
 import {CODEX_CLI_JS,batchProjectConfig,projectConfig} from './config.js';
@@ -22,11 +25,24 @@ import {frozenDigest,assertPlan} from './batch-coordinator.js';
 import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
 import {assertTrustedStandingStorage} from './trusted-storage.js';
 import {assertOperationalReadiness,executorBlocked,validateReadinessReceipt,assertLaunchProbeResult,physicalReadinessPath} from './operational-readiness.js';
+import {classifyExecutorOutcome,executorFailureReason} from './executor-failure.js';
+import {assertExecutableInstructions,completionContract,RESULT_FORMAT_INSTRUCTION,type CheckRef,type SandboxFacts} from './instruction-contract.js';
+import {isPolicyExecutor,possibleExecutorsForAttempt,parseCodexModelCatalog,evaluateModelAvailability,
+ type ExecutorChoice,type ModelAvailability} from './executor-policy.js';
+import {executorSandboxConfigArgs,executorSandboxMode,probeExecutorSandbox,evaluateExecutorSandboxReadiness,type ExecutorSandboxReadiness,HOST_NETWORK_CONTROL_SCRIPT,parseHostNetworkControl} from './executor-sandbox.js';
+import {verifyExternalInputs,type ExternalInput} from './check-inputs.js';
+import {controlFor,authorizeBaseline,recordBefore,readBefore,afterVerdict} from './cp03-control.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
 function eq(a:unknown,b:unknown){return canonical(a)===canonical(b);}
 type CommandResult={code:number;stdout:string;stderr:string;termination?:"TIMEOUT"|"SIGNAL"|"SPAWN_ERROR"};
+function verifierEnvironment(){return Object.fromEntries(Object.entries(process.env).filter(([k])=>['PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME'].includes(k.toUpperCase())));}
+// Suppress Node runtime warnings at their source for both C3.1 runs.
+// Preserve the strict stderr check and the ordinary launch verifier environment.
+export function cp03VerifierEnvironment():NodeJS.ProcessEnv {
+ return {...verifierEnvironment(),NODE_NO_WARNINGS:'1'};
+}
 async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,env:NodeJS.ProcessEnv=process.env){
  return new Promise<CommandResult>((resolve,reject)=>{
   const child=spawn(exe,args,{cwd,shell:false,windowsHide:true,env:{...env,GIT_TERMINAL_PROMPT:'0',npm_config_offline:'true'}});
@@ -86,7 +102,7 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
   return {status:'PASS' as const,authorityId:r.authorityId as string,digest};
  }catch{return {status:'HOLD' as const,authorityId:'',digest:''};}
 }
-type Check={id:string;executable:'npm'|'node'|'python';args:string[];timeoutSeconds:number};
+type Check={externalInputs?:ExternalInput[];expectedFailureSha256?:string;id:string;executable:'npm'|'node'|'python';args:string[];timeoutSeconds:number;inputFiles?:string[]};
 type CheckContract={schema:'GACM_BATCH_VERIFIER_V1';checks:Check[]};
 export type AuthorityHandoff={sourcePath:string;repository:string;commit:string;source:string;digest:string;excerpt:string};
 export async function readCanonicalAuthority(sourcePath:string):Promise<AuthorityHandoff>{
@@ -131,7 +147,7 @@ export function assertNativeExecutorMcpIsolation(raw:string):'DISABLED'|'ABSENT'
  return legacy?'DISABLED':'ABSENT';
 }
 export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,failure?:string,
-  mode?:ExecutionMode,authority?:AuthorityHandoff){
+  mode?:ExecutionMode,authority?:AuthorityHandoff,checks?:readonly CheckRef[],sandbox?:SandboxFacts){
  const effectiveMode=mode??(attempt>1?'INDEPENDENT_CHECK_REPAIR':'INITIAL_BUILD');
  const executionMode=effectiveMode==='EXECUTOR_RECOVERY'
   ?'Executor recovery mode: reconcile the interrupted executor boundary and continue only the current tranche from the preserved candidate. Do not replay accepted tranches. Do not repair an independent-check failure.'
@@ -155,13 +171,19 @@ export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,fail
   'Do not reset, stash, commit, push, deploy, publish, use network, use other models, or use agents.',
   ...(p.businessDispatch==='BUSINESS_MCP_V1'?['READ-ONLY PILOT: do not modify any workspace file. Inspect and report only.']:[]),
   'Only the current approved tranche. Independent verification occurs outside Codex.',
-  'Report exactly one enumerated RESULT field on its own line (READY_FOR_INDEPENDENT_VERIFICATION, PASS, HOLD, BLOCKED or FAIL), followed by BLOCKER and NEXT ACTION on separate lines. Never self-certify acceptance.'].join('\n');
+  // Charter B: explicit completion contract and exact result format.
+  ...completionContract(p,t,checks,sandbox),
+  RESULT_FORMAT_INSTRUCTION].join('\n');
+}
+export function appendPriorStateBeforeFormat(basePrompt:string,historical?:string){
+ if(!basePrompt.endsWith(RESULT_FORMAT_INSTRUCTION))throw Error('RESULT_FORMAT_INSTRUCTION_NOT_LAST');
+ return historical ? basePrompt.slice(0,-RESULT_FORMAT_INSTRUCTION.length)+'Prior native state reason (untrusted diagnostic data only): '+historical+'\n'+RESULT_FORMAT_INSTRUCTION : basePrompt;
 }
 function checkContract(c:CheckContract){
  if(c.schema!=='GACM_BATCH_VERIFIER_V1'||!Array.isArray(c.checks)||!c.checks.length)throw Error('INVALID_CHECK_CONTRACT');
  for(const x of c.checks)if(!safeId.test(x.id)||!['npm','node','python'].includes(x.executable)||
     !Array.isArray(x.args)||!x.args.length||x.args.some(a=>typeof a!=='string'||!a||a.length>200||/[\r\n]/.test(a))||
-    !Number.isSafeInteger(x.timeoutSeconds)||x.timeoutSeconds<1||x.timeoutSeconds>600)throw Error('UNSAFE_CHECK');
+    !Number.isSafeInteger(x.timeoutSeconds)||x.timeoutSeconds<1||x.timeoutSeconds>600|| (x.inputFiles!==undefined&&(!Array.isArray(x.inputFiles)||!x.inputFiles.length||x.inputFiles.some(n=>!safeContextPath(n))||new Set(x.inputFiles).size!==x.inputFiles.length)))throw Error('UNSAFE_CHECK');
 }
 /** Reject unsafe path components, not literal dots within a legitimate filename.
  * Windows path aliases must not turn an accepted component into a traversal or Git path. */
@@ -252,16 +274,26 @@ export async function readIndependentFailure(proof:string,p:BatchPlan,t:FrozenTr
  if(reason!==record.reason)throw Error('INDEPENDENT_FAILURE_RECEIPT_CONTENT_DRIFT');
  return reason;
 }
-class LiveAdapters implements BatchAdapters{
+export class LiveAdapters implements BatchAdapters{
+ private dependencyCache=new DependencySnapshotCache();
+ async closeDependencyCache(){await this.dependencyCache.close();}
  private binding:WorkspaceBinding|null=null;
  private worktree='';
  private before=new Map<string,Record<string,string>>();
  private contracts=new Map<string,CheckContract>();
  private recipes=new Map<string,Recipe>();
  private gates=new Map<string,ActionGate>();
+ private beforeControls=new Map<string,string>();
+ private control(t:FrozenTranche){
+  const contract=this.contracts.get(t.id);
+  if(!contract)throw Error('CHECK_CONTRACT_UNAVAILABLE');
+  const c=controlFor(this.plan,t,contract.checks,this.contractRoot);
+  return c?{p:this.plan,t,c,proof:this.proof}:undefined;
+ }
  private authority:AuthorityHandoff|null=null;
  private standingStartedAt:string|undefined;
   private batchStartedAt:string|undefined;
+ private lastPreflightReason:string|undefined;
   private remainingBatchMs(){
    if(!this.batchStartedAt)return Number.MAX_SAFE_INTEGER;
    return Date.parse(this.batchStartedAt)+this.plan.maxDurationSeconds*1000-Date.now();
@@ -277,7 +309,7 @@ class LiveAdapters implements BatchAdapters{
  private async contract(t:FrozenTranche){
   if(!safeId.test(t.id)||!this.contractRoot)throw Error('CHECK_CONTRACT_UNAVAILABLE');
   const x=JSON.parse(await readFile(path.join(this.contractRoot,t.id+'.json'),'utf8')) as CheckContract;
-  checkContract(x);if(sha(canonical(x))!==t.verificationContractDigest)throw Error('CHECK_CONTRACT_DRIFT');
+  checkContract(x);if(this.plan.verifierInputPolicy&&x.checks.some(c=>!c.inputFiles?.length))throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');if(sha(canonical(x))!==t.verificationContractDigest)throw Error('CHECK_CONTRACT_DRIFT');
   this.contracts.set(t.id,x);return x;
  }
  private async loadRecipe(t:FrozenTranche){
@@ -285,7 +317,8 @@ class LiveAdapters implements BatchAdapters{
   if(!safeId.test(t.id)||!dir)throw Error('EXECUTION_RECIPE_NOT_CONNECTED');
   const r=JSON.parse(await readFile(path.join(dir,t.id+'.json'),'utf8')) as Recipe;
   validateRecipe(r,t.id);
-  if(recipeDigest(r)!==t.executionRecipeDigest||r.steps.length!==2)throw Error('EXECUTION_RECIPE_DIGEST_OR_SEQUENCE_DRIFT');
+  if(!this.contracts.has(t.id))await this.contract(t);
+  if(recipeDigest(r)!==t.executionRecipeDigest||r.steps.length!==(this.control(t)?3:2))throw Error('EXECUTION_RECIPE_DIGEST_OR_SEQUENCE_DRIFT');
   this.recipes.set(t.id,r);return r;
  }
  private async identity(){
@@ -299,15 +332,16 @@ class LiveAdapters implements BatchAdapters{
  }
  async preflight(p:BatchPlan,s:BatchState,beforeSignature=false){
    this.batchStartedAt=s.startedAt;
+   this.lastPreflightReason=s.reason;
   const authority=await readCanonicalAuthority(this.authorityPath);
   if(this.authority&&this.authority.digest!==authority.digest)throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_DRIFT');
   this.authority=authority;
   if (p.readinessProtocol && (!p.standingAuthority||beforeSignature)) {
     const trustedRoot=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
     if (!trustedRoot) throw Error('READINESS_TRUSTED_ROOT_REQUIRED');
-    const controllerRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-    const controllerSha=await git(controllerRoot,'rev-parse','HEAD');
-    await validateReadinessReceipt(p as never,trustedRoot,s.executionCount===0?new Date():new Date(s.startedAt),controllerSha);
+    const controllerSha=await git(controllerRoot(),'rev-parse','HEAD');
+    if(await git(controllerRoot(),'status','--porcelain'))throw Error('LAUNCH_CONTROLLER_DIRTY');
+    await validateReadinessReceipt(p as never,trustedRoot,new Date(),controllerSha);
   }
   if(p.standingAuthority){
    this.standingStartedAt=s.startedAt;
@@ -366,19 +400,37 @@ class LiveAdapters implements BatchAdapters{
    }
   }
   await this.identity();
+  await validateContextSources(p,s,this.worktree);
    await assertOperationalReadiness({workspaceRoot:this.worktree,proofRoot:this.proof,
     dependencyStage:process.env.GACM_OFFLINE_DEPENDENCY_STAGE});
    const auth=await cmd(process.execPath,[CODEX_CLI_JS,'login','status'],this.worktree,30000);
   if(auth.termination||auth.code||!/Logged in using ChatGPT/i.test(auth.stdout+'\n'+auth.stderr))throw Error('SUBSCRIPTION_AUTH_NOT_VERIFIED');
+  // Charter F: every executor the signed policy may use must exist in the installed Codex
+  // catalog with that reasoning effort. Local catalog read; no model call.
+  await this.qualifyExecutorModels(p);
   const executables=new Set<Check['executable']>();
+  const frozenChecks:Check[]=[];
   const criterionCounts=new Map<string,number>();
   const addCriterion=(id:string)=>criterionCounts.set(id,(criterionCounts.get(id)??0)+1);
-  for(const t of p.tranches){const contract=await this.contract(t);const recipe=await this.loadRecipe(t);addCriterion(t.id);for(const c of contract.checks){executables.add(c.executable);addCriterion(c.id);}
+  for(const t of p.tranches){const contract=await this.contract(t);const recipe=await this.loadRecipe(t);addCriterion(t.id);for(const c of contract.checks){executables.add(c.executable);frozenChecks.push(c);addCriterion(c.id);}
+   // Charter B: reject incomplete instructions before any model invocation.
+   assertExecutableInstructions(p,t,contract.checks);
+   const baseline=this.control(t);
+   if(baseline){
+    const policy=await readFile(path.resolve(process.env.GACM_TRUSTED_AUTHORITY_ROOT!,p.readinessProtocol!.policyPath));
+    const oracle=JSON.parse(policy.toString('utf8')).launchChecklist?.verifier;
+    if(sha(policy)!==p.readinessProtocol!.policyDigest||oracle?.path!==baseline.c.args[3]||oracle.sha256!==baseline.c.args[4])
+     throw Error('CP03_LAUNCH_ORACLE_DRIFT');
+   }
    if(beforeSignature){
     await verifyChecklistDestinations(this.worktree,t);
-    for(let attempt=1;attempt<=t.maxAttempts;attempt++){
+    // Charter F: dry-run every executor the signed policy may use on each attempt, so a
+    // recipe that does not authorize the escalation model fails before signature.
+    for(let attempt=1;attempt<=t.maxAttempts;attempt++)for(const ex of possibleExecutorsForAttempt(p,attempt)){
      const gate=new ActionGate(recipe,t.id),action='launch-dry-run-'+attempt;
-     gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,parameters:{tranche:t.id,model:p.model,effort:p.reasoningEffort,attempt}});
+     const control=this.control(t);
+     if(control)gate.recordResult(authorizeBaseline(gate,p,t,control.c),'EXPECTED_FAILURE',['DRY_RUN_NOT_BASELINE_EVIDENCE']);
+     gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,parameters:{tranche:t.id,model:ex.model,effort:ex.reasoningEffort,attempt}});
      gate.recordResult(action,'EXECUTED',['DRY_RUN_NOT_EXECUTION_EVIDENCE']);
      gate.authorize({action_id:action+'-verify',step_id:gate.currentStep.step_id,action_kind:'INDEPENDENT_VERIFY',tool:'gacm-local-verifier',target:p.repository,parameters:{tranche:t.id,contractDigest:t.verificationContractDigest,candidateDigest:p.existingWorkspace?.initialCandidateDigest??'0'.repeat(64)}});
      gate.recordResult(action+'-verify','VERIFIED',['DRY_RUN_NOT_VERIFICATION_EVIDENCE']);
@@ -387,7 +439,7 @@ class LiveAdapters implements BatchAdapters{
    }
   }
   if(p.requiredCriteria?.some(id=>criterionCounts.get(id)!==1))throw Error('FROZEN_CRITERION_UNMAPPED_OR_AMBIGUOUS');
-  if(beforeSignature){const minimum=p.tranches.length*(p.maxSessionDurationSeconds??900)+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
+  if(beforeSignature){const minimum=p.tranches.length*(p.maxSessionDurationSeconds??900)+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum+p.tranches.reduce((s,t)=>s+(this.control(t)?.c.timeoutSeconds??0),0)>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
   for(const executable of executables){
     const exe=process.platform==='win32'&&executable==='npm'?process.execPath:executable;
     const args=process.platform==='win32'&&executable==='npm'?[await resolveNpmCliOnWindows(),'--version']:['--version'];
@@ -395,8 +447,12 @@ class LiveAdapters implements BatchAdapters{
     const available=await cmd(exe,args,this.worktree,Math.min(15000,remaining)).catch(()=>null);
     if(!available||available.code!==0||available.termination)throw Error('VERIFIER_EXECUTABLE_UNAVAILABLE:'+executable);
   }
+  // Charter C: qualify the executor's ACTUAL sandbox (not only the host) before any
+  // model dispatch. Local, zero provider cost; proves no workspace mutation.
+  await this.qualifyExecutorSandbox(p,executables,frozenChecks);
   if(p.existingWorkspace){
    await assertSignedWorkspaceBaseline(p,s,this.worktree);
+   if(beforeSignature&&this.control(p.tranches[0]))await this.qualifyCp03Baseline(p.tranches[0]);
    const contextArgs=nativeExecutorContextArgs(p);
    if(contextArgs.length){
     const remaining=this.remainingBatchMs();if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
@@ -418,33 +474,86 @@ class LiveAdapters implements BatchAdapters{
   if(s.lastCandidate&&(s.lastCandidate.workspaceId!==this.worktree||s.lastCandidate.changeDigest!==current.digest))
     throw Error('CANDIDATE_CHANGED_ON_CONTINUATION');
  }
- async execute(p:BatchPlan,t:FrozenTranche,attempt:number,op:string,prior:Candidate|null,mode:ExecutionMode='INDEPENDENT_CHECK_REPAIR'):Promise<ExecutionReceipt>{
+ // Run the baseline only at the native pre-dispatch boundary. Recovery of
+ // an executed action reads the earlier proof and never repeats the baseline.
+ async prepareDispatch(p:BatchPlan,t:FrozenTranche){
+  const control=this.control(t);
+  if(!control)return;
+  this.beforeControls.delete(t.id);
+  await this.assertStandingCurrent(p);
+  if((await readCanonicalAuthority(this.authorityPath)).digest!==p.governanceDigest)throw Error('VERIFIER_AUTHORITY_NOT_CURRENT');
+  const gate=new ActionGate(this.recipes.get(t.id)!,t.id);
+  const action=authorizeBaseline(gate,p,t,control.c);
+  const evidence=await this.runBefore(t,'DISPATCH');
+  gate.recordResult(action,'EXPECTED_FAILURE',[evidence.file]);
+  // A long baseline can cross readiness expiry. Recheck before reserving an attempt.
+  await validateReadinessReceipt(p,process.env.GACM_TRUSTED_AUTHORITY_ROOT!,new Date(),await git(controllerRoot(),'rev-parse','HEAD'));
+  this.beforeControls.set(t.id,evidence.sha256);
+ }
+ async qualifyCp03Baseline(t:FrozenTranche){
+  return this.runBefore(t,'QUALIFICATION');
+ }
+ private async runBefore(t:FrozenTranche,mode:'QUALIFICATION'|'DISPATCH'){
+  const b=this.control(t);
+  if(!b)throw Error('CP03_BASELINE_CONTRACT_REQUIRED');
+  const check=b.c;
+  return recordBefore(b,mode,async()=>(await snapshot(this.worktree,b.p.startSha)).digest,async()=>{
+   const ms=Math.min(check.timeoutSeconds*1000,this.remainingBatchMs());
+   if(ms<=0)throw Error('BATCH_DURATION_LIMIT');
+   return cmd(process.execPath,check.args,this.worktree,ms,cp03VerifierEnvironment());
+  });
+ }
+ private async executionGate(t:FrozenTranche,recipe:Recipe,digest?:string){
+  const gate=new ActionGate(recipe,t.id),b=this.control(t);
+  if(b){
+   const file=await readBefore(b,digest);
+   gate.recordResult(authorizeBaseline(gate,b.p,t,b.c),'EXPECTED_FAILURE',[file]);
+  }
+  return gate;
+ }
+ async execute(p:BatchPlan,t:FrozenTranche,attempt:number,op:string,prior:Candidate|null,mode:ExecutionMode='INDEPENDENT_CHECK_REPAIR',
+  executor?:ExecutorChoice):Promise<ExecutionReceipt>{
+  if(p.readinessProtocol&&!p.standingAuthority){
+   const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+   if(!root)throw Error('READINESS_TRUSTED_ROOT_REQUIRED');
+   const controllerSha=await git(controllerRoot(),'rev-parse','HEAD');
+   if(await git(controllerRoot(),'status','--porcelain'))throw Error('LAUNCH_CONTROLLER_DIRTY');
+   await validateReadinessReceipt(p as never,root,new Date(),controllerSha);
+  }
+  const ex=executor??{model:p.model,reasoningEffort:p.reasoningEffort};
+  if(!isPolicyExecutor(p,ex.model,ex.reasoningEffort))throw Error('EXECUTOR_NOT_AUTHORIZED_BY_SIGNED_POLICY');
   await this.identity();
   await verifyChecklistDestinations(this.worktree,t);
   if(p.existingWorkspace)await assertSignedWorkspaceBaseline(p,{lastCandidate:prior},this.worktree);
   const initial=await snapshot(this.worktree,p.startSha);
   const runId=p.batchId+'-'+t.id+'-'+attempt;
   const recipe=this.recipes.get(t.id);if(!recipe)throw Error('RECIPE_MISSING');
-  const gate=new ActionGate(recipe,t.id);
+  const beforeControlSha256=this.beforeControls.get(t.id);
+  const gate=await this.executionGate(t,recipe,beforeControlSha256);
   const step=gate.currentStep.step_id,action=runId+'-codex';
   gate.authorize({action_id:action,step_id:step,action_kind:'CODEX_EXECUTE',tool:'codex-cli',
-   target:p.repository,parameters:{tranche:t.id,model:p.model,effort:p.reasoningEffort,attempt}});
+   target:p.repository,parameters:{tranche:t.id,model:ex.model,effort:ex.reasoningEffort,attempt}});
   this.gates.set(runId,gate);
   this.before.set(runId,initial.hashes);
   const finalFile=path.join(this.proof,runId+'-final.txt');
   if(!this.authority)throw Error('CANONICAL_GOVERNANCE_HANDOFF_MISSING');
   const failure=mode==='INDEPENDENT_CHECK_REPAIR'&&attempt>1?
    await readIndependentFailure(this.proof,p,t,attempt-1,prior):undefined;
-  const prompt=buildCodexPrompt(p,t,attempt,failure,mode,this.authority);
+  const basePrompt=buildCodexPrompt(p,t,attempt,failure,mode,this.authority,this.contracts.get(t.id)?.checks,
+   this.sandboxReadiness?.probe?{pipedChildProcess:this.sandboxReadiness.probe.pipedChildProcess,affectedChecks:this.sandboxReadiness.affectedChecks,constraints:this.sandboxReadiness.constraints}:undefined);
+  const historical=contextFailureSummary(this.lastPreflightReason);
+  const prompt=appendPriorStateBeforeFormat(basePrompt,historical);
   await this.assertStandingCurrent(p);
    const remaining=this.remainingBatchMs();
    if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
-   const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',p.model,
-    '-c','model_reasoning_effort="medium"','--sandbox',p.businessDispatch==='BUSINESS_MCP_V1'?'read-only':'workspace-write','-c','windows.sandbox="unelevated"',
-    '-c','approval_policy="never"','-c','sandbox_workspace_write.network_access=false',...nativeExecutorContextArgs(p),
+   const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',ex.model,
+    '-c','model_reasoning_effort="'+ex.reasoningEffort+'"','--sandbox',executorSandboxMode(p),...executorSandboxConfigArgs(p),
+    '-c','approval_policy="never"',...nativeExecutorContextArgs(p),
      '--output-last-message',finalFile,prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining));
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
-  if(p.model==='gpt-5.6-terra')assertTerraCodexIdentity(r.stderr,p.model,p.reasoningEffort);
+  // Charter F: verify the CLI-reported model/effort for every executor (replayed against
+  // 175 historical logs: 169/170 Luna + 5/5 Terra pass; the one miss is a simulated fixture).
+  assertTerraCodexIdentity(r.stderr,ex.model,ex.reasoningEffort);
   let candidate=await snapshot(this.worktree,p.startSha);
   const finalText=await readFile(finalFile,'utf8').catch(()=>'');
   const blocked=!!r.termination||executorBlocked(r.code,finalText);
@@ -462,18 +571,71 @@ class LiveAdapters implements BatchAdapters{
    gate.recordResult(action,'EXECUTED',[path.join(this.proof,runId+'-codex.log')]);
   }
   const receipt:ExecutionReceipt={runId,candidate:{workspaceId:this.worktree,sourceSha:p.startSha,changeDigest:candidate.digest,changedPaths:candidate.names},
-    model:p.model,effort:p.reasoningEffort,status:blocked?'BLOCKED':'EXECUTED',failureReason:blocked?'EXECUTOR_EXIT_OR_HOLD_'+r.code:undefined};
+    model:ex.model,effort:ex.reasoningEffort,status:blocked?'BLOCKED':'EXECUTED'};
+  if(blocked){
+   // Evidence-based classification (label only). Raw log and final message stay preserved unmodified;
+   // the classification record is redacted, bounded and bound to both by SHA-256.
+   const classification=classifyExecutorOutcome({exitCode:r.code,termination:r.termination,stdout:r.stdout,stderr:r.stderr,finalText});
+   const classificationFile=path.join(this.proof,runId+'-executor-classification.json');
+   const body=JSON.stringify({...classification,runId,
+    logSha256:sha(await readFile(path.join(this.proof,runId+'-codex.log'))),finalSha256:sha(finalText),
+    candidateDigest:candidate.digest,observedAt:new Date().toISOString()},null,2)+'\n';
+   await writeFile(classificationFile,body,{flag:'wx'});
+   receipt.failureReason=executorFailureReason(classification);
+   receipt.failureClass=classification.failureClass;
+   receipt.failureEvidence={path:classificationFile,sha256:sha(body)};
+  }
   if(!blocked){
     const log=path.join(this.proof,runId+'-codex.log');
-    receipt.scopeEvidence={attempt,operationId:op,planDigest:frozenDigest(p),recipeDigest:t.executionRecipeDigest,contractDigest:t.verificationContractDigest,before:initial.hashes,logSha256:sha(await readFile(log)),finalSha256:sha(finalText)};
+    receipt.scopeEvidence={...(beforeControlSha256?{beforeControlSha256}:{}),attempt,operationId:op,planDigest:frozenDigest(p),recipeDigest:t.executionRecipeDigest,contractDigest:t.verificationContractDigest,before:initial.hashes,logSha256:sha(await readFile(log)),finalSha256:sha(finalText)};
   }
   return receipt;
+ }
+ modelAvailability?:ModelAvailability;
+ async qualifyExecutorModels(p:BatchPlan){
+  const remaining=this.remainingBatchMs();if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
+  const r=await cmd(process.execPath,[CODEX_CLI_JS,'debug','models'],this.worktree,Math.min(30000,remaining))
+   .catch(e=>({code:-1,stdout:'',stderr:String(e instanceof Error?e.message:e),termination:'SPAWN_ERROR' as const}));
+  if(r.termination||r.code!==0)throw Error('EXECUTOR_MODEL_CATALOG_UNAVAILABLE');
+  const availability=evaluateModelAvailability(p,parseCodexModelCatalog(r.stdout));
+  await mkdir(this.proof,{recursive:true});
+  await writeFile(path.join(this.proof,'executor-model-availability-'+Date.now()+'.json'),
+   JSON.stringify({...availability,planDigest:frozenDigest(p),executorPolicy:p.executorPolicy??null,catalogSha256:sha(r.stdout),
+    modelDispatched:false,providerCalls:0,observedAt:new Date().toISOString()},null,2)+'\n',{flag:'wx'});
+  this.modelAvailability=availability;
+  if(availability.status!=='READY')throw Error(availability.reason??'EXECUTOR_MODEL_UNAVAILABLE');
+  return availability;
+ }
+ sandboxReadiness?:ExecutorSandboxReadiness;
+ async qualifyExecutorSandbox(p:BatchPlan,executables:ReadonlySet<Check['executable']>,checks:readonly Check[]){
+  if(executorSandboxMode(p)==='read-only'){this.sandboxReadiness=evaluateExecutorSandboxReadiness(p,null,[...checks]);return this.sandboxReadiness;}
+  // 180 s: the first elevated-sandbox use of a large workspace performs one-time access setup
+  // (observed >60 s on a real workspace, ~2 s afterwards). Local and zero-cost.
+  const remaining=()=>{const r=this.remainingBatchMs();if(r<=0)throw Error('BATCH_DURATION_LIMIT');return Math.min(180000,r);};
+  const npmCli=process.platform==='win32'&&executables.has('npm')?await resolveNpmCliOnWindows():undefined;
+  const probe=await probeExecutorSandbox(executables,{
+   nodeExecutable:process.execPath,npmCli,
+   runInSandbox:command=>cmd(process.execPath,[CODEX_CLI_JS,'sandbox','-P',':workspace',...executorSandboxConfigArgs(p),
+    ...nativeExecutorContextArgs(p),'-C',this.worktree,'--',...command],this.worktree,remaining())
+    .catch(e=>({code:-1,stdout:'',stderr:String(e instanceof Error?e.message:e),termination:'SPAWN_ERROR' as const})),
+   workspaceStatus:()=>git(this.worktree,'status','--porcelain','--untracked-files=all'),
+   // Host control for network isolation: one TCP connect from this host to the same endpoint, no data.
+   hostNetworkControl:()=>cmd(process.execPath,['-e',HOST_NETWORK_CONTROL_SCRIPT],this.worktree,15000).then(r=>parseHostNetworkControl(r.stdout)),
+  },checks);
+  const readiness=evaluateExecutorSandboxReadiness(p,probe,[...checks]);
+  await mkdir(this.proof,{recursive:true});
+  await writeFile(path.join(this.proof,'executor-sandbox-readiness-'+Date.now()+'.json'),
+   JSON.stringify({...readiness,planDigest:frozenDigest(p),workspace:this.worktree,sandboxMode:executorSandboxMode(p),
+    sandboxConfig:executorSandboxConfigArgs(p),modelDispatched:false,providerCalls:0,observedAt:new Date().toISOString()},null,2)+'\n',{flag:'wx'});
+  this.sandboxReadiness=readiness;
+  if(readiness.status==='HOLD')throw Error(readiness.reason??'EXECUTOR_SANDBOX_NOT_QUALIFIED');
+  return readiness;
  }
  async qualifyReadOnlyStanding(p:BatchPlan,s:BatchState){
   if(!p.standingAuthority||!p.businessDispatch||p.maxProviderSpendUsd!==0||!p.existingWorkspace||p.tranches.some(t=>!t.forbiddenPaths.includes('**')))throw Error('STANDING_LAUNCH_NOT_READ_ONLY');
   await this.preflight(p,s);
   const before=await snapshot(this.worktree,p.startSha),refs:string[]=[];
-  for(const t of p.tranches){const r=await this.checks(t);if(r.status!=='PASS')throw Error('STANDING_LAUNCH_BASELINE_HOLD:'+t.id+':'+r.reason);refs.push(...r.refs);}
+  for(const t of p.tranches){const r=await this.checks(t,new Set(),{kind:'STANDING_BASELINE'});if(r.status!=='PASS')throw Error('STANDING_LAUNCH_BASELINE_HOLD:'+t.id+':'+r.reason);refs.push(...r.refs);}
   if((await snapshot(this.worktree,p.startSha)).digest!==before.digest)throw Error('STANDING_LAUNCH_CANDIDATE_DRIFT');
   return {candidate:before.digest,refs};
  }
@@ -484,28 +646,100 @@ class LiveAdapters implements BatchAdapters{
   for(const n of modified)if(!allowed(t,n))
     throw Error('TRANCHE_PATH_ESCAPED:'+n);
  }
-  private async checks(t:FrozenTranche,reuse=new Set<string>()){
+ private async authorityHold(t:FrozenTranche,reason:string,candidateDigest:string){
+  await mkdir(this.proof,{recursive:true});
+  const ref=path.join(this.proof,'verifier-authority-hold-'+t.id+'-'+randomUUID()+'.json');
+  await writeFile(ref,JSON.stringify({schema:'GACM_VERIFIER_AUTHORITY_HOLD_V1',reason,candidateDigest,
+   authorityDigest:this.authority?.digest??null,trancheId:t.id})+'\n',{flag:'wx'});
+  return {status:'HOLD' as const,refs:[ref],reason,family:'SECURITY_AUTHORITY_FAILURE'};
+ }
+ private async protectedFrozenCheck(exe:string,args:string[],isolatedRoot:string,checkMs:number,batchMs=checkMs+30000):Promise<CommandResult>{
+  const limitMs=Math.min(checkMs+30000,batchMs),started=Date.now(),remaining=()=>Math.max(1,limitMs-(Date.now()-started));
+  const outside=await verifierScratch('probe');
+  const marker=path.join(outside,'sentinel'),link=path.join(isolatedRoot,'__gacm_sandbox_probe__'),own=path.join(isolatedRoot,'__gacm_sandbox_own__');
+  const sandboxArgs=['sandbox','-P',':workspace',...executorSandboxConfigArgs(this.plan),'-C',isolatedRoot,'--'];
+  const dependencyPath=path.join(isolatedRoot,'node_modules');
+  const hasDependencies=await lstat(dependencyPath).then(()=>true,(e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return false;throw e;});
+  // A nested junction may point into the sandbox-writable system temp directory.
+  // Refuse all nested links until a separately qualified link policy exists.
+  const scan=async()=>{
+   if(!hasDependencies)return true;
+   const script="const f=require('fs/promises');f.readdir(process.argv[1],{recursive:true,withFileTypes:true}).then(a=>{if(a.length>250000||a.some(x=>x.isSymbolicLink()))process.exit(2)}).catch(()=>process.exit(3));";
+   const r=await cmd(process.execPath,['-e',script,dependencyPath],isolatedRoot,Math.min(15000,remaining()));
+   return r.code===0&&!r.termination;
+  };
+  try{
+   if(!await scan())return {code:-1,stdout:'',stderr:'FROZEN_DEPENDENCY_LINK_SCAN_HOLD',termination:'SPAWN_ERROR'};
+   await writeFile(marker,'BEFORE',{flag:'wx'});await symlink(outside,link,process.platform==='win32'?'junction':'dir');
+   const script="const f=require('fs');let r={read:false,via:'',absolute:'',own:''};try{r.read=f.readFileSync(process.argv[1],'utf8')==='BEFORE'}catch(e){r.read=String(e.code)};for(const [k,p] of [['via',process.argv[2]],['absolute',process.argv[1]],['own',process.argv[3]]]){try{f.writeFileSync(p,'CHANGED');r[k]='ALLOWED'}catch(e){r[k]=String(e.code)}};console.log(JSON.stringify(r));";
+   const probe=await cmd(process.execPath,[CODEX_CLI_JS,...sandboxArgs,process.execPath,'-e',script,marker,path.join(link,'sentinel'),own],isolatedRoot,remaining());
+   let facts:any;try{facts=JSON.parse(probe.stdout.trim().split(/\r?\n/).at(-1)??'');}catch{}
+   const denied=(x:unknown)=>x==='EPERM'||x==='EACCES';
+   if(probe.code!==0||probe.termination||facts?.read!==true||!denied(facts?.via)||!denied(facts?.absolute)||facts?.own!=='ALLOWED'||await readFile(marker,'utf8')!=='BEFORE')
+    return {code:-1,stdout:'',stderr:'FROZEN_SANDBOX_PROTECTION_NOT_PROVEN',termination:'SPAWN_ERROR'};
+  }finally{await rm(link,{recursive:true,force:true});await rm(own,{force:true});await rm(outside,{recursive:true,force:true});}
+  if(Date.now()-started>=limitMs)return {code:-1,stdout:'',stderr:'FROZEN_SANDBOX_BUDGET_EXHAUSTED',termination:'TIMEOUT'};
+  const result=await cmd(process.execPath,[CODEX_CLI_JS,...sandboxArgs,exe,...args],isolatedRoot,Math.min(checkMs,remaining()));
+  if(!await scan())return {code:-1,stdout:'',stderr:'FROZEN_DEPENDENCY_LINK_SCAN_HOLD',termination:'SPAWN_ERROR'};
+  return result;
+ }
+  private async checks(t:FrozenTranche,reuse=new Set<string>(), authorization:
+   {kind:'GATE';gate:ActionGate;action:string;beforeSha?:string}|{kind:'STANDING_BASELINE'}|{kind:'ACCEPTED_REVALIDATION';acceptedIds:string[];beforeSha?:string}){
+  const authorityNow=await readCanonicalAuthority(this.authorityPath);
+  const approval=await verifyBatchApproval(this.plan,frozenDigest(this.plan),this.batchStartedAt);
+  const authorityCurrent=!!this.authority&&authorityNow.digest===this.authority.digest&&
+   approval.status==='PASS'&&approval.digest===frozenDigest(this.plan)&&approval.authorityId===this.plan.approval.authorityRecord;
+  const actionAuthorized=authorization.kind==='GATE'
+   ?authorization.gate.decisions.some(d=>d.action===authorization.action&&d.result==='ALLOW')
+   :authorization.kind==='STANDING_BASELINE'
+    ?!!this.plan.standingAuthority&&!!this.plan.businessDispatch&&this.plan.maxProviderSpendUsd===0&&t.forbiddenPaths.includes('**')
+    :authorization.acceptedIds.includes(t.id)&&this.plan.tranches.some(x=>x.id===t.id);
+  if(!authorityCurrent||!actionAuthorized)return this.authorityHold(t,!authorityCurrent?'VERIFIER_AUTHORITY_NOT_CURRENT':'VERIFIER_ACTION_NOT_AUTHORIZED',(await snapshot(this.worktree,this.plan.startSha)).digest);
+
   const contract=this.contracts.get(t.id)||await this.contract(t);
   const refs:string[]=[];
+   const control=this.control(t);
+   await verifyExternalInputs(contract.checks);
+   if(control){
+    const prior=authorization.kind==='STANDING_BASELINE'?undefined:authorization.beforeSha;
+    refs.push(await readBefore(control,prior));
+   }
    for(const c of contract.checks){
+    const controlled=control?.c.id===c.id;
     const reusedRef=[...reuse].find(x=>path.basename(x).startsWith('verify-'+t.id+'-'+c.id+'-'));
-    if(reusedRef){refs.push(reusedRef);continue;}
+    if(reusedRef&&!controlled){refs.push(reusedRef);continue;}
    await this.assertStandingCurrent(this.plan);
+   if(this.plan.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);
    const before=await snapshot(this.worktree,this.plan.startSha);
    const exe=process.platform==='win32'&&c.executable==='npm'?process.execPath:c.executable;
    const args=process.platform==='win32'&&c.executable==='npm'?
     [await resolveNpmCliOnWindows(),...c.args]:c.args;
     const remaining=this.remainingBatchMs();
     if(remaining<=0)return {status:'HOLD' as const,refs,reason:'BATCH_DURATION_LIMIT',family:c.id};
-    const r:CommandResult=await cmd(exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining)).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:"SPAWN_ERROR"}));
+    const r:CommandResult=await cmd(controlled?process.execPath:exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining),controlled?cp03VerifierEnvironment():process.env).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:"SPAWN_ERROR"}));
    const after=await snapshot(this.worktree,this.plan.startSha);
    const ref=path.join(this.proof,'verify-'+t.id+'-'+c.id+'-'+Date.now()+'.json');
     await writeFile(ref,JSON.stringify({schema:'GACM_RELIABILITY_EVIDENCE_V1',check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,termination:r.termination??null,
       candidate:before.digest,after:after.digest,contract:t.verificationContractDigest,verifier:sha(canonical(c)),environment:{platform:process.platform,node:process.version,arch:process.arch},
       dependencyClosure:Object.keys(before.hashes).sort(),inputs:before.hashes,authority:this.authority?.digest??'LOCAL_CONTROLLER'})+'\n');
-   refs.push(ref);
-   const controls={verifierIdentity:true,contractIdentity:true,authorityCurrent:true,actionAuthorized:true,
-    budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!r.termination,receiptIntegrity:true};
+    refs.push(ref);
+    if(controlled){
+     await verifyExternalInputs([c]);
+     const verdict=afterVerdict(r);
+     const proof=JSON.parse(await readFile(ref,'utf8'));
+     if(verdict==='HOLD'||before.digest===this.plan.existingWorkspace!.initialCandidateDigest||
+        before.digest!==after.digest||!eq(proof.check,c)||proof.code!==r.code||proof.stdout!==r.stdout||
+        proof.stderr!==r.stderr||proof.termination!==null||proof.contract!==t.verificationContractDigest||
+        proof.candidate!==before.digest||proof.after!==after.digest)
+      return {status:'HOLD' as const,refs,reason:'CP03_STRUCTURED_PASS_UNPROVEN',family:'VERIFIER_INTEGRITY'};
+    }
+    // Charter H: controls are measured, not asserted. The executed check must belong to the frozen
+    // contract whose digest the plan signed, and the receipt on disk must be the one just written.
+    const writtenReceipt=await readFile(ref,'utf8').catch(()=>'');
+    const controls={verifierIdentity:contract.checks.some(x=>canonical(x)===canonical(c)),
+     contractIdentity:sha(canonical(contract))===t.verificationContractDigest,authorityCurrent,actionAuthorized,
+     budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!r.termination,
+     receiptIntegrity:(()=>{try{const w=JSON.parse(writtenReceipt);return w.check?.id===c.id&&w.code===r.code&&w.candidate===before.digest&&w.after===after.digest;}catch{return false;}})()};
    const receipt={checkId:c.id,candidate:before.digest,after:after.digest,code:r.code,termination:r.termination??null,
     stdout:r.stdout,stderr:r.stderr};
    const classification:VerifierFailureClass=classifyVerifierFailure({exitCode:r.termination?null:r.code,termination:r.termination,
@@ -514,12 +748,25 @@ class LiveAdapters implements BatchAdapters{
    if(classification==='BUDGET_STOP')return {status:'HOLD' as const,refs,reason:'BUDGET_STOP',family:classification};
    if(classification==='INFRASTRUCTURE_FAILURE')return {status:'HOLD' as const,refs,reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+(r.termination??'NO_EXIT_STATUS'),family:classification};
    if(classification==='VERIFIER_DEFECT')return {status:'HOLD' as const,refs,reason:'VERIFIER_DEFECT',family:classification};
-   if(r.code===0&&classification==='UNKNOWN_EVIDENCE')continue;
+    if(r.code===0&&classification==='UNKNOWN_EVIDENCE'){
+     // Charter H: a pass whose own inputs the builder modified must also pass with the frozen (startSha) inputs.
+     const modified=builderModifiedVerifierInputs(c,before.names);
+     if(modified.length){
+      const control=await runFrozenVerifierControl(c,modified,{root:this.worktree,startSha:this.plan.startSha,proofDir:this.proof,
+       trancheId:t.id,candidateDigest:before.digest,dependencyCache:this.dependencyCache,dependencyTimeoutMs:Math.min(240000,this.remainingBatchMs()),digest:async()=>(await snapshot(this.worktree,this.plan.startSha)).digest,
+       ...(process.platform==='win32'?{protectedRun:async(_check:unknown,isolatedRoot:string)=>this.protectedFrozenCheck(exe,args,isolatedRoot,c.timeoutSeconds*1000,Math.max(1,this.remainingBatchMs()))}:{}),
+       run:async(_check,isolatedRoot)=>cmd(exe,args,isolatedRoot,Math.max(1,Math.min(c.timeoutSeconds*1000,this.remainingBatchMs()))).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:'SPAWN_ERROR' as const}))});
+      if(control.receipt)refs.push(control.receipt);
+      if(control.status!=='PASS')return {status:'HOLD' as const,refs,reason:verifierIntegrityReason(c.id,modified,control),family:'VERIFIER_INTEGRITY'};
+     }
+     continue;
+    }
    if(classification==='UNKNOWN_EVIDENCE')return {status:'HOLD' as const,refs,reason:'UNKNOWN_VERIFIER_EVIDENCE',family:classification};
    if(r.code)return {status:'FAIL' as const,refs,
     reason:`${c.id}: expected exit code 0; actual exit code ${r.code}; ${verifierFailureDetail(r.stdout,r.stderr,ref)}`,
     family:`${classification}:${c.id}`};
   }
+  await verifyExternalInputs(contract.checks);
   return {status:'PASS' as const,refs,reason:'',family:''};
  }
  async verify(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt):Promise<VerificationReceipt>{
@@ -530,9 +777,26 @@ class LiveAdapters implements BatchAdapters{
   const proposed={action_id:action,step_id:step,action_kind:'INDEPENDENT_VERIFY' as const,tool:'gacm-local-verifier',
    target:p.repository,parameters:{tranche:t.id,contractDigest:t.verificationContractDigest,
     candidateDigest:r.candidate.changeDigest}};
-  if(gate.authorityState==='VERIFICATION')gate.authorizeVerificationRetry(proposed);
-  else gate.authorize(proposed);
-  const x=await this.checks(t);
+  let denied=false;
+  try{
+   if(gate.authorityState==='VERIFICATION')gate.authorizeVerificationRetry(proposed);
+   else gate.authorize(proposed);
+  }catch(e){
+   if(e instanceof Error&&['ACTION_AUTHORITY_DENIED','RECOVERY_ACTION_AUTHORITY_DENIED','RECOVERY_ACTION_RESULT_NOT_AUTHORIZED'].includes(e.message))denied=true;
+   else throw e;
+  }
+  const x=denied?await this.authorityHold(t,'VERIFIER_ACTION_NOT_AUTHORIZED',r.candidate.changeDigest):
+   await this.checks(t,new Set(),{kind:'GATE',gate,action,beforeSha:r.scopeEvidence?.beforeControlSha256});
+  if(x.reason==='VERIFIER_AUTHORITY_NOT_CURRENT'||x.reason==='VERIFIER_ACTION_NOT_AUTHORIZED'){
+   const objectiveId=p.originalObjective??p.batchId;
+   await writeFile(path.join(this.proof,r.runId+'-action-authority.json'),
+    JSON.stringify({recipeDigest:recipeDigest(gate.recipe),state:gate.authorityState,
+     decisions:gate.decisions,transitions:gate.transitions,hold:x.reason,evidence:x.refs})+'\n');
+   return {status:'HOLD',issuerRole:'INDEPENDENT_VERIFIER',runId:r.runId,changeDigest:r.candidate.changeDigest,
+    contractDigest:t.verificationContractDigest,evidenceRefs:x.refs,defectFamily:x.family,reason:x.reason,
+    objectiveId,receiptObjectiveId:objectiveId,receiptCandidateDigest:r.candidate.changeDigest,criteria:{},
+    authorityCurrent:x.reason!=='VERIFIER_AUTHORITY_NOT_CURRENT',receiptValid:false};
+  }
   if(gate.authorityState==='VERIFICATION')gate.recordVerificationRetry(action,'VERIFIED',x.refs);
   else gate.recordResult(action,'VERIFIED',x.refs);
   await writeFile(path.join(this.proof,r.runId+'-action-authority.json'),
@@ -567,13 +831,22 @@ class LiveAdapters implements BatchAdapters{
      r.runId!==p.batchId+'-'+t.id+'-'+attempt||rec.operationId!==sha(frozenDigest(p)+':'+t.id+':'+attempt)||
      !rec.before||typeof rec.before!=='object'||Array.isArray(rec.before)||
      rec.logSha256!==sha(await exactFile(log))||rec.finalSha256!==sha(await exactFile(final)))throw Error('RECOVERY_EXECUTION_RECEIPT_DRIFT');
-  const recipe=await this.loadRecipe(t),gate=new ActionGate(recipe,t.id),action=r.runId+'-codex';
+  if(!isPolicyExecutor(p,r.model,r.effort))throw Error('RECOVERY_EXECUTOR_NOT_AUTHORIZED_BY_SIGNED_POLICY');
+  const recipe=await this.loadRecipe(t),gate=await this.executionGate(t,recipe,rec.beforeControlSha256),action=r.runId+'-codex';
   gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,
-   parameters:{tranche:t.id,model:p.model,effort:p.reasoningEffort,attempt}});
+   parameters:{tranche:t.id,model:r.model,effort:r.effort,attempt}});
   gate.recordResult(action,'EXECUTED',[log]);this.gates.set(r.runId,gate);this.before.set(r.runId,rec.before);
   await this.verifyCandidateScope(p,t,r);
   return this.verify(p,t,r);
  }
+ private async frozenControlPassed(refs:readonly string[],trancheId:string,checkId:string,candidate:string):Promise<boolean>{
+   for(const ref of refs.filter(x=>path.basename(x).startsWith('verifier-control-'+trancheId+'-'+checkId+'-')&&path.dirname(x)===this.proof)){
+    try{const st=await lstat(ref);if(!st.isFile()||st.isSymbolicLink())continue;
+     const x=JSON.parse(await readFile(ref,'utf8'));
+     if(x.schema==='GACM_FROZEN_VERIFIER_CONTROL_V1'&&x.status==='PASS'&&x.restored===true&&x.candidate===candidate&&x.check?.id===checkId)return true;}catch{}
+   }
+   return false;
+  }
  async revalidateAccepted(p:BatchPlan,s:BatchState,c:Candidate){
   if((await snapshot(this.worktree,p.startSha)).digest!==c.changeDigest)throw Error('REVALIDATION_CANDIDATE_DRIFT');
   const ids=s.accepted.map(x=>x.trancheId),refs:string[]=[],criteria:Record<string,string>={};
@@ -590,14 +863,17 @@ class LiveAdapters implements BatchAdapters{
       const valid=record.schema==='GACM_RELIABILITY_EVIDENCE_V1'&&record.check&&(record.check as Check).id===check.id&&record.code===0&&record.termination===null&&
        record.candidate===c.changeDigest&&record.after===c.changeDigest&&Array.isArray(record.dependencyClosure)&&
        JSON.stringify(record.dependencyClosure)===JSON.stringify(Object.keys(inputs).sort())&&typeof record.contract==='string'&&typeof record.verifier==='string'&&
-       record.environment!==undefined&&typeof record.authority==='string'&&record.authority===(this.authority?.digest??'LOCAL_CONTROLLER');
+       record.environment!==undefined&&typeof record.authority==='string'&&record.authority===(this.authority?.digest??'LOCAL_CONTROLLER')&&
+       // Charter H: a pass on builder-modified verifier inputs is reusable only with its passing frozen-verifier control.
+       (builderModifiedVerifierInputs(check,Object.keys(inputs)).length===0||await this.frozenControlPassed(accepted?.evidenceRefs??[],t.id,check.id,c.changeDigest));
       if(valid&&evaluateReliabilityEvidenceReuse({receiptValid:true,authorityCurrent:true,dependencyClosureKnown:true,
        affectedByChangedDependency:canonical(inputs)!==canonical(current.hashes),priorContract:record.contract,currentContract:t.verificationContractDigest,
        priorVerifier:record.verifier,currentVerifier:sha(canonical(check)),priorEnvironment:record.environment,currentEnvironment:{platform:process.platform,node:process.version,arch:process.arch},
        priorInputs:inputs,currentInputs:current.hashes})==='REUSE')reusable.add(ref);
      }catch{ /* invalid receipts fail closed to revalidation */ }
     }
-    const check=await this.checks(t,reusable);refs.push(...check.refs);
+    const beforeSha=accepted?.evidenceRefs.map(f=>/^cp03-before-([a-f0-9]{64})[.]json$/.exec(path.basename(f))?.[1]).find(Boolean);
+    const check=await this.checks(t,reusable,{kind:'ACCEPTED_REVALIDATION',acceptedIds:ids,beforeSha});refs.push(...check.refs);
    if(check.status!=='PASS')return {status:check.status,issuerRole:'INDEPENDENT_VERIFIER',
     candidateChangeDigest:c.changeDigest,acceptedTrancheIds:ids,evidenceRefs:refs};
    Object.assign(criteria,await this.passedCriteria(t));
@@ -625,6 +901,14 @@ export async function inspectAttachedBatchProject(project:string,branch?:string)
 /** Shared, owner-protected launch admission. This proves the verifier and
  * runtime baseline are executable; it is not product acceptance or authority. */
 const controllerRoot=()=>path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+export async function continuationReadinessCurrent(p:BatchPlan):Promise<boolean>{
+ try{
+  const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;if(!root||!p.readinessProtocol)return false;
+  const sha=await git(controllerRoot(),'rev-parse','HEAD');
+  if(await git(controllerRoot(),'status','--porcelain'))return false;
+  await validateReadinessReceipt(p as never,root,new Date(),sha);return true;
+ }catch{return false;}
+}
 const launchReceiptPath=(root:string,p:BatchPlan)=>path.join(root,'plans',p.batchId+'.launch-checklist.json');
 async function launchContext(p:BatchPlan,root:string){
  assertPlan(p);
@@ -688,7 +972,7 @@ export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
   if(await proofPathExists(receiptFile)){await readLaunchChecklistReceipt(p,resolvedRoot,ctx);return {release,recheck:()=>assertRegisteredLaunchChecklist(p,resolvedRoot)};}
   const spec=ctx.info.checklist,workspace=p.existingWorkspace!.workspacePath,before=await snapshot(workspace,p.startSha),environment=await launchEnvironment(p);
   if(before.digest!==ctx.candidate.digest||sha(await readFile(spec.verifier.path))!==spec.verifier.sha256)throw Error('LAUNCH_BASELINE_OR_VERIFIER_DRIFT');
-  const probeEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>['PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME'].includes(k.toUpperCase())));
+  const probeEnv=verifierEnvironment();
   const loader=pathToFileURL(path.join(controllerRoot(),'node_modules','tsx','dist','loader.mjs')).href;
   const result=await cmd(process.execPath,['--import',loader,spec.verifier.path,'--launch-preflight',frozenDigest(p),p.startSha,before.digest],workspace,spec.timeoutSeconds*1000,probeEnv);
   const after=await snapshot(workspace,p.startSha);
@@ -708,7 +992,7 @@ export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
 /** Existing standing signatures bind a read-only workflow, not the daily id.
  * Use its already signed independent verifier checks before ticket consumption.
  * No new grant or product acceptance is created. */
-async function qualifyStandingLaunch(p:BatchPlan,root:string){
+export async function qualifyStandingLaunch(p:BatchPlan,root:string){
  if(!p.standingAuthority||!p.businessDispatch||p.maxProviderSpendUsd!==0||!p.existingWorkspace||p.tranches.some(t=>!t.forbiddenPaths.includes('**')))throw Error('STANDING_LAUNCH_NOT_READ_ONLY');
  const base=path.join(root,'launch-checks');await mkdir(base,{recursive:true});await physicalReadinessPath(base);
  const scratch=await mkdtemp(path.join(base,p.batchId+'-standing-'));
@@ -718,10 +1002,11 @@ async function qualifyStandingLaunch(p:BatchPlan,root:string){
   const result=await adapter.qualifyReadOnlyStanding(p,s);
   await writeFile(path.join(scratch,'standing-launch-checklist.json'),JSON.stringify({schema:'GACM_STANDING_LAUNCH_CHECKLIST_V1',status:'PASS',planDigest:frozenDigest(p),project:p.project,candidateDigest:result.candidate,controllerSha:await git(controllerRoot(),'rev-parse','HEAD'),evidence:await Promise.all(result.refs.map(async f=>({path:f,sha256:sha(await readFile(f))}))),modelDispatched:false,providerCalls:0,productionMutation:false})+'\n',{flag:'wx'});
  }catch(e){await writeFile(path.join(scratch,'HOLD.json'),JSON.stringify({status:'HOLD',reason:e instanceof Error?e.message:String(e)})+'\n',{flag:'wx'}).catch(()=>{});throw e;}
+ finally{await adapter.closeDependencyCache();}
 }
 
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
-export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean}={}):Promise<BatchState>{
+export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean;confirmRecovery?:string}={}):Promise<BatchState>{
  assertPlan(plan);
  const cfg=batchProjectConfig(plan.project,plan);
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
@@ -772,7 +1057,8 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   if(current===null)await writeFile(planFile,body,{flag:'wx'});
   const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
   const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
-  return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory)).run(plan);
+  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory)).run(plan,{confirmRecovery:options.confirmRecovery});}
+  finally{await adapter.closeDependencyCache();}
  }finally{await release();}
 }
 

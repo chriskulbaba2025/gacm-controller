@@ -4,15 +4,22 @@
  * execution, independent verification and deterministic scope checks.
  */
 import { createHash } from 'node:crypto';
+import type {ContextBinding} from './context-integrity.js';
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import {assertExecutorPolicy,usesNonDefaultExecutor,usesModel,executorForAttempt,isPolicyExecutor,verificationFailIsModelFixable,
+  type ExecutorPolicy,type ExecutorChoice} from './executor-policy.js';
+import {executorRecoveryDecision,parseExecutorBlockedReason} from './executor-failure.js';
+import {verifierRetryJustified} from './verifier-integrity.js';
 
 export type BatchOutcome = 'PASS' | 'FAIL' | 'HOLD';
 export type Phase = 'PENDING' | 'EXECUTING' | 'VERIFYING' | 'REPAIRING' | 'COMPLETE' | 'FAIL' | 'HOLD';
 export type ExecutionMode = 'INITIAL_BUILD' | 'INDEPENDENT_CHECK_REPAIR' | 'EXECUTOR_RECOVERY';
 export type ApprovalResult = { status: BatchOutcome; authorityId: string; digest: string };
 export type Candidate = { workspaceId: string; sourceSha: string; changeDigest: string; changedPaths: string[] };
-export type ExecutionReceipt = { runId: string; candidate: Candidate; model: string; effort: string; status: 'EXECUTED' | 'BLOCKED'; failureReason?: string; actualSpendUsd?: number; scopeEvidence?: {attempt:number;operationId:string;planDigest:string;recipeDigest:string;contractDigest:string;before:Record<string,string>;logSha256:string;finalSha256:string} };
+export type ExecutionReceipt = { runId: string; candidate: Candidate; model: string; effort: string; status: 'EXECUTED' | 'BLOCKED'; failureReason?: string;
+  /** Evidence-based executor failure class (label only; see executor-failure.ts). */
+  failureClass?: string; failureEvidence?: {path:string;sha256:string}; actualSpendUsd?: number; scopeEvidence?: {beforeControlSha256?:string;attempt:number;operationId:string;planDigest:string;recipeDigest:string;contractDigest:string;before:Record<string,string>;logSha256:string;finalSha256:string} };
 export type VerificationReceipt = { status: BatchOutcome; issuerRole: string; runId: string; changeDigest: string; contractDigest: string; evidenceRefs: string[]; defectFamily?: string; reason?: string;
   /** Independent verifier's typed recovery recommendation. It never changes the candidate or authorizes Builder execution. */
   failureClass?: 'INFRASTRUCTURE'|'INTERRUPTED'|'PRODUCT_DEFECT'|'VERIFIER_DEFECT'|'SECURITY_SCOPE'|'AUTHORITY'|'BUDGET'|'UNKNOWN';
@@ -31,11 +38,16 @@ export type BatchPlan = {
   schema: 'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1';
   batchId: string; project: string; repository: string; startSha: string; approvedBranch: string;
   existingWorkspace?: SignedExistingWorkspace;
+  contextBinding?:ContextBinding;
+  verifierInputPolicy?:'GACM_REVIEWED_INPUT_MANIFEST_V1';
   originalObjective?: string; requiredCriteria?: string[];
   projectAttachmentDigest?: string; governanceCommit?: string; governanceDigest?: string;
   businessDispatch?: 'BUSINESS_MCP_V1';
   standingAuthority?: StandingAuthority;
-  model: 'gpt-5.6-luna'|'gpt-5.6-terra'; reasoningEffort: 'medium';
+  /** Starting executor. Legacy plans: gpt-5.6-luna|gpt-5.6-terra at medium. With executorPolicy: must equal policy.start. */
+  model: string; reasoningEffort: string;
+  /** Owner-signed model choice and escalation (Charter F). Absent => legacy single-model behaviour. */
+  executorPolicy?: ExecutorPolicy;
   readinessProtocol?: {schema:string;policyDigest:string;receiptPath:string;policyPath:string;minimumIndependentScore:number};
   maxExecutions: number; maxDurationSeconds: number; maxSessionDurationSeconds?: number;
   maxProviderSpendUsd: number; estimatedProviderSpendUsd?: number;
@@ -48,17 +60,25 @@ export type BatchState = {
   phase: Phase; trancheIndex: number; attempts: Record<string,number>;
   familyAttempts: Record<string,number>; executionCount: number; startedAt: string;
   reservedSpendUsd: number; actualSpendUsd: number;
-  inFlight: {trancheId:string;operationId:string;runId?:string;receipt?:ExecutionReceipt;verificationRetries?:number}|null;
+  inFlight: {trancheId:string;operationId:string;runId?:string;receipt?:ExecutionReceipt;verificationRetries?:number;
+    /** Executor selected for this attempt by the signed policy (Charter F). */
+    model?:string;effort?:string}|null;
+  /** Independent-verifier FAILs per tranche that count toward signed escalation (Charter F). */
+  modelFixableFailures?: Record<string,number>;
+  /** Executor-blocked failure classes per tranche, in order (Charter E repeat detection). */
+  executorBlocks?: Record<string,string[]>;
   accepted: Array<{trancheId:string;runId:string;workspaceId:string;changeDigest:string;evidenceRefs:string[]}>;
   lastCandidate: Candidate|null;
-  intents?: Array<{operationId:string;trancheId:string;kind:'BUILDER'|'VERIFICATION';runId?:string;candidateDigest?:string}>;
+  intents?: Array<{operationId:string;trancheId:string;kind:'BUILDER'|'VERIFICATION';runId?:string;candidateDigest?:string;model?:string;effort?:string;escalated?:boolean}>;
   outcomes?: Array<{operationId:string;kind:'BUILDER'|'VERIFICATION';status:string;candidateDigest?:string;evidenceRefs?:string[]}>;
   reason?: string;
+  lastResumeCheck?: {at:string;reason:string};
 };
 export interface BatchAdapters {
   verifyApproval(plan:BatchPlan,digest:string,batchStartedAt?:string):Promise<ApprovalResult>;
   preflight(plan:BatchPlan,state:BatchState):Promise<void>;
-  execute(plan:BatchPlan,tranche:FrozenTranche,attempt:number,operationId:string,prior:Candidate|null,mode?:ExecutionMode):Promise<ExecutionReceipt>;
+  prepareDispatch?(plan:BatchPlan,tranche:FrozenTranche):Promise<void>;
+  execute(plan:BatchPlan,tranche:FrozenTranche,attempt:number,operationId:string,prior:Candidate|null,mode?:ExecutionMode,executor?:ExecutorChoice):Promise<ExecutionReceipt>;
   verify(plan:BatchPlan,tranche:FrozenTranche,receipt:ExecutionReceipt):Promise<VerificationReceipt>;
   resumeVerification?(plan:BatchPlan,tranche:FrozenTranche,receipt:ExecutionReceipt):Promise<VerificationReceipt>;
   verifyCandidateScope(plan:BatchPlan,tranche:FrozenTranche,receipt:ExecutionReceipt):Promise<void>;
@@ -119,10 +139,14 @@ export function assertPlan(plan:BatchPlan):void {
        typeof w.workspacePath!=='string'||!path.isAbsolute(w.workspacePath)||typeof w.executionBranch!=='string'||!w.executionBranch||
        !/^[a-f0-9]{64}$/.test(w.bindingSha256)||!/^[a-f0-9]{64}$/.test(w.initialCandidateDigest))throw Error('INVALID_SIGNED_WORKSPACE_BINDING');
   }
-  if(!['gpt-5.6-luna','gpt-5.6-terra'].includes(plan.model)||plan.reasoningEffort!=='medium')throw Error('UNAUTHORIZED_MODEL_OR_EFFORT');
-  // Terra is an explicit signed-plan selection, never an escalation from an existing Luna batch.
-  // Restrict the opt-in to the currently verified local product admission mechanism.
-  if(plan.model==='gpt-5.6-terra'){
+  if(plan.verifierInputPolicy!==undefined&&plan.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1')throw Error('INVALID_VERIFIER_INPUT_POLICY');
+  assertExecutorPolicy(plan);
+  // Any non-default executor (Terra or any other model/effort), whether it starts the
+  // tranche or is the signed escalation target, is an explicit signed-plan selection.
+  // Existing signed Luna batches are never escalated. Restrict non-default executors
+  // to the verified local product admission mechanism (previously Terra-only).
+  if(usesNonDefaultExecutor(plan)){
+    const scopeError=usesModel(plan,'gpt-5.6-terra')?'UNAUTHORIZED_TERRA_SCOPE':'UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE';
     const r=plan.readinessProtocol;
     if(!plan.projectAttachmentDigest||!plan.existingWorkspace||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined||
        plan.project==='charter-maintenance'||/(?:^|[/:])(?:gacm-trial|gacm-controller|gacm-qualification-sandbox)(?:\.git)?$/i.test(plan.repository)||
@@ -131,7 +155,7 @@ export function assertPlan(plan:BatchPlan):void {
        r.receiptPath!=='plans/'+plan.batchId+'.readiness.json'||typeof r.policyPath!=='string'||!r.policyPath||
        !Number.isSafeInteger(r.minimumIndependentScore)||r.minimumIndependentScore<97||r.minimumIndependentScore>100||
        typeof plan.originalObjective!=='string'||!plan.originalObjective.trim()||!plan.requiredCriteria?.length)
-      throw Error('UNAUTHORIZED_TERRA_SCOPE');
+      throw Error(scopeError);
   }
   if(!Number.isFinite(plan.maxProviderSpendUsd)||plan.maxProviderSpendUsd<0||plan.maxProviderSpendUsd>50||
       (plan.estimatedProviderSpendUsd!==undefined&&(!Number.isFinite(plan.estimatedProviderSpendUsd)||plan.estimatedProviderSpendUsd<0||plan.estimatedProviderSpendUsd>plan.maxProviderSpendUsd))||
@@ -217,11 +241,12 @@ export class BatchCoordinator {
   private expired(plan:BatchPlan,state:BatchState):boolean{
     return this.now().getTime()-Date.parse(state.startedAt)>=plan.maxDurationSeconds*1000;
   }
-  async run(plan:BatchPlan):Promise<BatchState>{
+  /** `confirmRecovery`: operator's exact failure-class token asserting a blocked cause was corrected (Charter E). */
+  async run(plan:BatchPlan,options:{confirmRecovery?:string}={}):Promise<BatchState>{
     assertPlan(plan);
-    return this.store.withLock(plan.batchId,()=>this.runLocked(plan));
+    return this.store.withLock(plan.batchId,()=>this.runLocked(plan,options));
   }
-  private async runLocked(plan:BatchPlan):Promise<BatchState>{
+  private async runLocked(plan:BatchPlan,options:{confirmRecovery?:string}={}):Promise<BatchState>{
     const digest=frozenDigest(plan);
     const prior=await this.store.load(plan.batchId);
     let s:BatchState=prior??{schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:plan.batchId,frozenDigest:digest,
@@ -235,6 +260,9 @@ export class BatchCoordinator {
       s.phase=phase;s.reason=reason;await this.store.save(s);return s;
     };
   if(s.phase==='COMPLETE'||s.phase==='FAIL')return s;
+  // Older persisted H stops may still carry an executed in-flight receipt.
+  // Do not re-enter verification automatically after a terminal verifier stop.
+  if(s.phase==='HOLD'&&/^(?:VERIFIER_REPEATED_UNCHANGED_FAILURE:|VERIFIER_INFRASTRUCTURE_UNAVAILABLE:(?:SPAWN_ERROR|NO_EXIT_STATUS)$|VERIFIER_INTEGRITY:)/.test(s.reason??''))return s;
   // Normal and restarted verification share the same acceptance boundary.
   const acceptVerified=async(tranche:FrozenTranche,receipt:ExecutionReceipt,result:VerificationReceipt):Promise<string|undefined>=>{
     if(tranche.id!==plan.tranches[s.trancheIndex]?.id||canonical(s.accepted.map(x=>x.trancheId))!==canonical(plan.tranches.slice(0,s.trancheIndex).map(x=>x.id)))return 'ACCEPTED_TRANCHE_SEQUENCE_DRIFT';
@@ -267,7 +295,8 @@ export class BatchCoordinator {
       return stop('VERIFICATION_RESTART_RECONCILIATION_UNAVAILABLE');
     if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
     const persisted=s.inFlight.receipt;
-    if(tranche.id!==plan.tranches[s.trancheIndex]?.id||s.inFlight.runId!==persisted.runId||persisted.model!==plan.model||persisted.effort!==plan.reasoningEffort||
+    if(tranche.id!==plan.tranches[s.trancheIndex]?.id||s.inFlight.runId!==persisted.runId||!isPolicyExecutor(plan,persisted.model,persisted.effort)||
+       (s.inFlight.model!==undefined&&(persisted.model!==s.inFlight.model||persisted.effort!==s.inFlight.effort))||
        persisted.candidate.sourceSha!==plan.startSha||!persisted.candidate.workspaceId||! /^[a-f0-9]{64}$/.test(persisted.candidate.changeDigest)||
        (s.lastCandidate&&s.lastCandidate.workspaceId!==persisted.candidate.workspaceId))
       return stop('VERIFICATION_RESTART_RECEIPT_IDENTITY_DRIFT');
@@ -284,10 +313,15 @@ export class BatchCoordinator {
     }
     if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
     const resume=this.adapters.resumeVerification?.bind(this.adapters)??this.adapters.verify.bind(this.adapters);
-    let result:VerificationReceipt;
+    let result:VerificationReceipt;let restartOverride:string|undefined;
     try{
       result=await resume(plan,tranche,persisted);
+      let previous:string|undefined;
       while(result.status==='HOLD'&&verifierRecoveryAllowed(tranche,result)){
+        // Charter H: no unchanged re-run of a deterministic or recurring verifier failure.
+        const justified=verifierRetryJustified(result.reason,previous);
+        if(!justified.retry){restartOverride=justified.stop!==result.reason?justified.stop:undefined;break;}
+        previous=result.reason;
         if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         const retries=(s.inFlight.verificationRetries??0)+1;
         if(retries>(tranche.verificationRecovery?.maxRetries??2))break;
@@ -296,19 +330,38 @@ export class BatchCoordinator {
         s.outcomes!.push({operationId:s.inFlight.operationId+':verify:'+retries,kind:'VERIFICATION',status:result.status,candidateDigest:persisted.candidate.changeDigest,evidenceRefs:result.evidenceRefs});
       }
     }catch(error){return stop('VERIFICATION_INTERRUPTED:'+String(error instanceof Error?error.message:error));}
-    if(result.status!=='PASS')return stop(result.reason||'VERIFICATION_RESTART_HOLD');
+    if(result.status!=='PASS'){
+      // Preserve the candidate and close the in-flight verifier boundary.
+      // A subsequent run must not silently retry a stopped verifier.
+      s.lastCandidate=persisted.candidate;s.inFlight=null;
+      return stop(restartOverride??(result.reason||'VERIFICATION_RESTART_HOLD'));
+    }
     const failure=await acceptVerified(tranche,persisted,result);
     if(failure){s.lastCandidate=persisted.candidate;s.inFlight=null;return stop(failure);}
     if(s.trancheIndex===plan.tranches.length)return s;
   }
   let recoveringExecutor=false;
   if(s.phase==='HOLD'){
+    // A pre-dispatch readiness stop consumed no action. Recheck the entire
+    // preflight before allowing this precise hold to continue; accepted work
+    // and counters remain intact. Never use this path for an in-flight action.
+    if(s.reason==='BLOCKED:READINESS_RECEIPT_INVALID'&&!s.inFlight){
+      const approval=await this.adapters.verifyApproval(plan,digest,s.startedAt);
+      if(approval.status!=='PASS'||approval.digest!==digest||approval.authorityId!==plan.approval.authorityRecord)
+        return stop('APPROVAL_MISSING_STALE_OR_UNTRUSTED');
+      try{await this.adapters.preflight(plan,s);}catch(e){s.lastResumeCheck={at:this.now().toISOString(),reason:e instanceof Error?e.message:String(e)};await this.store.save(s);return s;}
+      s.phase='PENDING';delete s.reason;await this.store.save(s);
+    }else{
     // A runtime executor can fail before producing any candidate or provider
     // effect.  Reconcile that exact boundary once, then resume the frozen
     // plan without changing its digest or approval.  Any candidate mutation,
     // non-executor hold, or missing in-flight record remains terminal.
     recoveringExecutor=Boolean(s.reason?.startsWith('EXECUTOR_BLOCKED:')&&s.inFlight);
     if(recoveringExecutor){
+      // Charter E: governed recovery at the native boundary, for every entry point.
+      // Refused or unconfirmed recovery changes nothing: no state, counters or proof are touched.
+      const decision=executorRecoveryDecision(s.reason,s.executorBlocks?.[s.inFlight!.trancheId],options.confirmRecovery);
+      if(!decision||!decision.allowed)throw Error(decision?.code??'EXECUTOR_RECOVERY_UNCLASSIFIED');
       if(!this.adapters.reconcileExecutionEffect)
         return stop('EXECUTOR_EFFECT_RECONCILIATION_UNAVAILABLE');
       const recoveryApproval=await this.adapters.verifyApproval(plan,digest,s.startedAt);
@@ -317,10 +370,14 @@ export class BatchCoordinator {
       try{await this.adapters.preflight(plan,s);}catch(error){
         return stop('EXECUTOR_RECOVERY_BINDING_UNAVAILABLE:'+String(error instanceof Error?error.message:error));
       }
-      if(await this.adapters.reconcileExecutionEffect(plan,s)==='UNKNOWN')
-        return stop('EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED');
+      // Audit Obs 2: only a proven NO_EFFECT may clear the in-flight record and redispatch
+      // (mirrors the in-flight path below). RECONCILED or UNKNOWN fail closed.
+      const effect=await this.adapters.reconcileExecutionEffect(plan,s);
+      if(effect!=='NO_EFFECT')
+        return stop(effect==='UNKNOWN'?'EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED':'EXECUTOR_EFFECT_ALREADY_RECONCILED');
       s.reason='RECOVERY_RECONCILIATION_PENDING';s.phase='PENDING';s.inFlight=null;await this.store.save(s);
     }else return s;
+    }
   }
     if(s.inFlight){
       const pending=plan.tranches.find(t=>t.id===s.inFlight?.trancheId);
@@ -352,6 +409,9 @@ export class BatchCoordinator {
           return stop('APPROVAL_REVOKED_OR_DRIFT');
         await this.adapters.preflight(plan,s);
         if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
+        // A failed pre-dispatch control consumes neither an intent nor an attempt.
+        await this.adapters.prepareDispatch?.(plan,tranche);
+        if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         if(plan.standingAuthority||plan.projectAttachmentDigest){
           const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
           if(rechecked.status!=='PASS'||rechecked.authorityId!==plan.approval.authorityRecord||rechecked.digest!==digest)
@@ -360,13 +420,18 @@ export class BatchCoordinator {
         if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         s.phase=attempt===1?'EXECUTING':'REPAIRING';
         const opId=createHash('sha256').update(digest+':'+tranche.id+':'+attempt).digest('hex');
-        s.inFlight={trancheId:tranche.id,operationId:opId,verificationRetries:0};
-        s.intents.push({operationId:opId,trancheId:tranche.id,kind:'BUILDER'});
+        // Charter F: the signed policy selects the executor. Only independent-verifier
+        // FAILs (model-fixable) advance escalation. An executor block neither starts nor
+        // reverses escalation: recovery keeps the executor already earned by prior FAILs.
+        const executor=executorForAttempt(plan,s.modelFixableFailures?.[tranche.id]??0);
+        s.inFlight={trancheId:tranche.id,operationId:opId,verificationRetries:0,model:executor.model,effort:executor.reasoningEffort};
+        s.intents.push({operationId:opId,trancheId:tranche.id,kind:'BUILDER',model:executor.model,effort:executor.reasoningEffort,escalated:executor.escalated});
         s.attempts[tranche.id]=attempt;s.executionCount++;s.reservedSpendUsd+=estimate;
         await this.store.save(s);
         const mode:ExecutionMode=recoveringExecutor&&attempt>1?'EXECUTOR_RECOVERY':
           attempt>1?'INDEPENDENT_CHECK_REPAIR':'INITIAL_BUILD';
-        const receipt=await this.adapters.execute(plan,tranche,attempt,opId,s.lastCandidate,mode);
+        const receipt=await this.adapters.execute(plan,tranche,attempt,opId,s.lastCandidate,mode,
+          {model:executor.model,reasoningEffort:executor.reasoningEffort});
         // Recovery is a one-dispatch context. A later retry, if required by
         // an independent check, must be classified as independent repair.
         if(recoveringExecutor){s.reason=undefined;recoveringExecutor=false;}
@@ -376,12 +441,17 @@ export class BatchCoordinator {
             return stop('ACTUAL_EXPENDITURE_CEILING');
           s.actualSpendUsd+=receipt.actualSpendUsd;
         } else if(estimate>0)return stop('COST_RECEIPT_UNAVAILABLE');
-        if(receipt.model!==plan.model||receipt.effort!==plan.reasoningEffort)return stop('EXECUTOR_MODEL_DRIFT');
+        if(receipt.model!==executor.model||receipt.effort!==executor.reasoningEffort)return stop('EXECUTOR_MODEL_DRIFT');
         if(receipt.candidate.sourceSha!==plan.startSha||!receipt.candidate.workspaceId||
            !/^[a-f0-9]{64}$/.test(receipt.candidate.changeDigest)||
            (s.lastCandidate&&s.lastCandidate.workspaceId!==receipt.candidate.workspaceId))
           return stop('WORKSPACE_OR_CANDIDATE_IDENTITY_DRIFT');
-        if(receipt.status!=='EXECUTED')return stop('EXECUTOR_BLOCKED:'+(receipt.failureReason||'UNKNOWN'));
+        if(receipt.status!=='EXECUTED'){
+          const blockedReason='EXECUTOR_BLOCKED:'+(receipt.failureReason||'UNKNOWN');
+          const cls=parseExecutorBlockedReason(blockedReason)?.failureClass??'UNKNOWN';
+          s.executorBlocks={...(s.executorBlocks??{}),[tranche.id]:[...(s.executorBlocks?.[tranche.id]??[]),cls]};
+          return stop(blockedReason);
+        }
         if(this.expired(plan,s))return stop('BATCH_DURATION_LIMIT');
         if(plan.standingAuthority||plan.projectAttachmentDigest){
           const rechecked=await this.adapters.verifyApproval(plan,digest,s.startedAt);
@@ -395,7 +465,12 @@ export class BatchCoordinator {
         try{result=await this.adapters.verify(plan,tranche,receipt);}
         catch(error){return stop('VERIFICATION_INTERRUPTED:'+String(error instanceof Error?error.message:error));}
         s.outcomes.push({operationId:opId,kind:'BUILDER',status:result.status,candidateDigest:receipt.candidate.changeDigest,evidenceRefs:result.evidenceRefs});
+        let previous:string|undefined,retryOverride:string|undefined;
         while(result.status==='HOLD'&&verifierRecoveryAllowed(tranche,result)){
+          // Charter H: no unchanged re-run of a deterministic or recurring verifier failure.
+          const justified=verifierRetryJustified(result.reason,previous);
+          if(!justified.retry){retryOverride=justified.stop!==result.reason?justified.stop:undefined;break;}
+          previous=result.reason;
           const retries=(s.inFlight.verificationRetries??0)+1;
           const maxRetries=tranche.verificationRecovery?.maxRetries??2;
           if(retries>maxRetries)break;
@@ -417,8 +492,13 @@ export class BatchCoordinator {
           if(failure)return stop(failure);
           continue;
         }
-        if(result.status==='HOLD')return stop(result.reason||'INDEPENDENT_VERIFICATION_HOLD');
+        if(result.status==='HOLD')return stop(retryOverride??(result.reason||'INDEPENDENT_VERIFICATION_HOLD'));
         if(result.status!=='FAIL')return stop('UNKNOWN_VERIFICATION_RESULT');
+        // Charter F: a FAIL that the verifier attributes to anything other than a product
+        // defect is not model-fixable; stop for intervention instead of spending another attempt.
+        if(plan.executorPolicy&&!verificationFailIsModelFixable(result))
+          return stop('NON_MODEL_FIXABLE_VERIFICATION_FAILURE:'+(result.failureClass??'UNSPECIFIED'));
+        s.modelFixableFailures={...(s.modelFixableFailures??{}),[tranche.id]:(s.modelFixableFailures?.[tranche.id]??0)+1};
         const family=result.defectFamily||'UNCLASSIFIED_VERIFICATION_FAILURE';
         s.familyAttempts[family]=(s.familyAttempts[family]||0)+1;
         await this.store.save(s);

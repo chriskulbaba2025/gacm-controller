@@ -180,7 +180,10 @@ export function parseExecutorVerdict(text: string): ExecutorVerdict {
   if((text.match(/^RESULT:/gm)??[]).length!==1)return "UNKNOWN";
   // A separated annotation is explanatory only; the exact enumerated field
   // remains the sole verdict. Ambiguous fields and nonzero exits fail closed.
-  const match = text.match(/^RESULT:[ \t]*(?:\r?\n[ \t]*)?([A-Z_]+)(?:[ \t]+[—–-][ \t]+([^\r\n]+))?[ \t]*\r?$/m);
+  // Blank lines between `RESULT:` and the value are layout only (observed in
+  // historical executor final messages, e.g. `RESULT:\n\nPASS`); the value must still
+  // be the first token of its own line and the only RESULT field.
+  const match = text.match(/^RESULT:[ \t]*(?:\r?\n[ \t]*)*([A-Z_]+)(?:[ \t]+[—–-][ \t]+([^\r\n]+))?[ \t]*\r?$/m);
   if (!match || (match[2] && /\bRESULT:/i.test(match[2]))) return "UNKNOWN";
   const value = match[1];
   return ["PASS", "READY_FOR_INDEPENDENT_VERIFICATION", "HOLD", "BLOCKED", "FAIL"].includes(value)

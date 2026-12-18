@@ -115,7 +115,7 @@ export const PRYSM_BINDINGS: Record<PrysmBindingName, PrysmBindingConfig> = {
 };
 
 export const CODEX_MODEL = process.env.PRYSM_GACM_CODEX_MODEL || "gpt-5.6-luna";
-export const CONTROLLER_ROOT = "C:\\Users\\kulba\\Desktop\\prysm-gacm-mcp";
+export const CONTROLLER_ROOT = process.env.PRYSM_GACM_CONTROLLER_ROOT || "C:\\Users\\kulba\\Desktop\\prysm-gacm-mcp";
 export const CODEX_CLI_JS =
   process.env.PRYSM_GACM_CODEX_CLI_JS ||
   "C:\\Users\\kulba\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";

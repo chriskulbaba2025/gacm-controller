@@ -105,7 +105,7 @@ test('executor-blocked T3 resumes after accepted prior tranches',async()=>{
   {trancheId:'T2',runId:'run-2',workspaceId:'same-worktree',changeDigest:prior2.changeDigest,evidenceRefs:['t2-proof']}],
  lastCandidate:prior2,reason:'EXECUTOR_BLOCKED:EXECUTOR_EXIT_OR_HOLD_1'};
  await r.store.save(state);
- const resumed=await r.run.run(p);
+ const resumed=await r.run.run(p,{confirmRecovery:'LEGACY_UNCLASSIFIED'}); // Charter E: legacy holds need explicit confirmation
  assert.equal(resumed.phase,'COMPLETE');
  assert.equal(resumed.executionCount,4);
  assert.deepEqual(events.filter(x=>x.startsWith('T')),['T3:2:same-worktree']);
@@ -117,7 +117,7 @@ test('executor recovery fails closed without effect reconciliation',async()=>{
   frozenDigest:frozenDigest(p),phase:'HOLD',trancheIndex:0,attempts:{T1:1},familyAttempts:{},executionCount:1,
   reservedSpendUsd:0,actualSpendUsd:0,startedAt:new Date().toISOString(),inFlight:{trancheId:'T1',operationId:'op',runId:'run'},accepted:[],lastCandidate:null,
   reason:'EXECUTOR_BLOCKED:EXECUTOR_EXIT_OR_HOLD_1'};
- await r.store.save(state);const stopped=await r.run.run(p);
+ await r.store.save(state);const stopped=await r.run.run(p,{confirmRecovery:'LEGACY_UNCLASSIFIED'});
  assert.equal(stopped.phase,'HOLD');assert.equal(stopped.reason,'EXECUTOR_EFFECT_RECONCILIATION_UNAVAILABLE');
 });
 test('executor recovery fails closed when effect is unknown',async()=>{
@@ -126,7 +126,7 @@ test('executor recovery fails closed when effect is unknown',async()=>{
   frozenDigest:frozenDigest(p),phase:'HOLD',trancheIndex:0,attempts:{T1:1},familyAttempts:{},executionCount:1,
   reservedSpendUsd:0,actualSpendUsd:0,startedAt:new Date().toISOString(),inFlight:{trancheId:'T1',operationId:'op',runId:'run'},accepted:[],lastCandidate:null,
   reason:'EXECUTOR_BLOCKED:EXECUTOR_EXIT_OR_HOLD_1'};
- await r.store.save(state);const stopped=await r.run.run(p);
+ await r.store.save(state);const stopped=await r.run.run(p,{confirmRecovery:'LEGACY_UNCLASSIFIED'});
  assert.equal(stopped.phase,'HOLD');assert.equal(stopped.reason,'EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED');
 });
 test('missing signature cannot approve and valid Ed25519 signature can',async()=>{
@@ -163,6 +163,7 @@ test('per-action recipe authorizes only exact frozen action and ordered transiti
     bounded_judgment_slots:[],acceptable_prior_states:['EXECUTION'],expected_result_states:['VERIFIED'],
     evidence_requirements:['verifier-log'],stop_conditions:['evidence-drift']}]};
  assert.match(recipeDigest(recipe),/^[a-f0-9]{64}$/);
+ recipe.steps[1].allowed_actions[0].parameter_constraints.allowed_values={tranche:['T1']};
  const gate=new ActionGate(recipe,'T1');
  const exec={action_id:'a1',step_id:'exec',action_kind:'CODEX_EXECUTE',tool:'codex-cli',
    target:p.repository,parameters:{tranche:'T1'}};
@@ -174,6 +175,8 @@ test('per-action recipe authorizes only exact frozen action and ordered transiti
  assert.equal(gate.authorize(v),'ALLOW');
  gate.recordResult('a2','VERIFIED',['test-log']);
  assert.equal(gate.authorityState,'VERIFICATION');
+ assert.equal(gate.authorizeVerificationRetry({...v,action_id:'retry'}),'ALLOW');
+ assert.throws(()=>gate.authorizeVerificationRetry({...v,action_id:'bad-retry',parameters:{tranche:'OTHER'}}),/RECOVERY_ACTION_AUTHORITY_DENIED/);
  assert.throws(()=>gate.authorize(exec),/ACTION_AUTHORITY_DENIED/);
 });
 test('per-action gate denies unapproved action before execution',()=>{
@@ -206,4 +209,34 @@ test('verifier infrastructure HOLD does not dispatch another repair or classify 
  assert.equal(state.phase,'HOLD');assert.equal(state.reason,'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT');
  assert.equal(state.executionCount,1);assert.deepEqual(state.familyAttempts,{});assert.equal(state.accepted.length,0);
  assert.deepEqual(events.filter(x=>x.startsWith('T')),['T1:1:NEW']);
+});
+
+for(const reason of ['VERIFIER_AUTHORITY_NOT_CURRENT','VERIFIER_ACTION_NOT_AUTHORIZED']){
+ test('coordinator preserves authority HOLD reason '+reason,async()=>{
+  const p=plan(2),r=await runner({verify:async(_p,t,receipt)=>({status:'HOLD',issuerRole:'INDEPENDENT_VERIFIER',runId:receipt.runId,changeDigest:receipt.candidate.changeDigest,contractDigest:t.verificationContractDigest,evidenceRefs:['authority-hold-receipt'],reason,defectFamily:'SECURITY_AUTHORITY_FAILURE'})});
+  const state=await r.run.run(p);assert.equal(state.phase,'HOLD');assert.equal(state.reason,reason);assert.equal(state.accepted.length,0);
+ });
+}
+
+test('readiness stop after accepted work preserves attempts and resumes after refresh',async()=>{
+ let fresh=true, executions=0;
+ const r=await runner({
+  preflight:async()=>{if(!fresh)throw Error('READINESS_RECEIPT_INVALID');},
+  execute:async(p,t)=>{executions++;return {runId:'r-'+t.id,candidate:candidate(executions),model:p.model,effort:p.reasoningEffort,status:'EXECUTED'};},
+  verify:async(_p,t,receipt)=>{if(t.id==='T1')fresh=false;return {status:'PASS',issuerRole:'INDEPENDENT_VERIFIER',runId:receipt.runId,changeDigest:receipt.candidate.changeDigest,contractDigest:t.verificationContractDigest,evidenceRefs:['evidence']};}
+ });
+ const p=plan(2),held=await r.run.run(p);
+ assert.equal(held.reason,'BLOCKED:READINESS_RECEIPT_INVALID');assert.equal(held.executionCount,1);assert.deepEqual(held.accepted.map(x=>x.trancheId),['T1']);
+ const again=await r.run.run(p);assert.equal(again.reason,'BLOCKED:READINESS_RECEIPT_INVALID');assert.equal(again.lastResumeCheck?.reason,'READINESS_RECEIPT_INVALID');assert.ok(again.lastResumeCheck?.at);assert.equal(again.executionCount,1);
+ fresh=true;const resumed=await r.run.run(p);assert.equal(resumed.phase,'COMPLETE');assert.equal(resumed.executionCount,2);assert.deepEqual(resumed.accepted.map(x=>x.trancheId),['T1','T2']);assert.equal(executions,2);
+});
+
+test('pre-dispatch oracle refusal leaves the last attempt, execution budget and accepted work untouched',async()=>{
+ const p=plan(2);p.tranches[1].maxAttempts=1;p.approval.frozenDigest=frozenDigest(p);
+ const r=await runner({prepareDispatch:async(_p,t)=>{if(t.id==='T2')throw Error('CP03_EXPECTED_FAILURE_UNPROVEN');}});
+ const state=await r.run.run(p);
+ assert.equal(state.reason,'BLOCKED:CP03_EXPECTED_FAILURE_UNPROVEN');
+ assert.deepEqual(state.attempts,{T1:1});assert.equal(state.executionCount,1);
+ assert.deepEqual(state.accepted.map(x=>x.trancheId),['T1']);assert.equal(state.inFlight,null);
+ assert.equal(state.intents?.length,1);assert.deepEqual(await r.run.run(p),state);
 });

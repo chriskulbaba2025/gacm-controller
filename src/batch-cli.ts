@@ -1,25 +1,60 @@
 /** Local native CLI: one signed approval runs the whole bounded sequence. */
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {runApprovedBatch,inspectAttachedBatchProject,runNextScheduledProduct} from './batch-live.js';
+import {runApprovedBatch,inspectAttachedBatchProject,runNextScheduledProduct,continuationReadinessCurrent} from './batch-live.js';
 import {type BatchPlan} from './batch-coordinator.js';
 import {batchProjectConfig} from './config.js';
 import {batchProofLocation,buildReliabilityStatus,loadBoundBatchState} from './batch-proof.js';
 import type {SchedulePolicy} from './product-scheduling.js';
+import {lstat} from 'node:fs/promises';
+import {frozenDigest} from './batch-coordinator.js';
+import {projectConfig} from './config.js';
+import {batchLeaseStatus} from './execution-lock.js';
+import {resolveContinuation,type ContinuationDecision} from './continuation.js';
+import {parseExecutorBlockedReason} from './executor-failure.js';
+
+/** Status-first continuation from CURRENT native state. Read-only. */
+export async function inspectContinuation(plan:BatchPlan,confirmRecovery?:string):Promise<ContinuationDecision>{
+ batchProjectConfig(plan.project,plan);
+ const {proofDirectory}=batchProofLocation(plan.project,plan.batchId);
+ const proofExists=await lstat(proofDirectory).then(()=>true,(e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return false;throw e;});
+ let state=null,stateError:string|undefined;
+ try{state=await loadBoundBatchState(plan.project,plan.batchId);}catch(e){stateError=e instanceof Error?e.message:String(e);}
+ const lease=await batchLeaseStatus(projectConfig('gacm').proofRoot,plan.batchId);
+ const readinessCurrent=state?.phase==='HOLD'&&state.reason==='BLOCKED:READINESS_RECEIPT_INVALID'&&!state.inFlight
+  ?await continuationReadinessCurrent(plan):undefined;
+ return resolveContinuation({planDigest:frozenDigest(plan),proofExists,state,stateError,lease,confirmRecovery,readinessCurrent});
+}
 
 async function main(){
  const [verb,arg1,arg2]=process.argv.slice(2);
  if(verb==='run'){
-  if(!arg1||arg2)throw Error('Usage: npm run batch:run -- <absolute-batch-plan.json>');
+  // Usage: run <absolute-plan.json> [--confirm-recovery <CLASS>]  (Charter E: governed recovery)
+  const rest=process.argv.slice(4);
+  if(!arg1||(rest.length&&(rest.length!==2||rest[0]!=='--confirm-recovery'||!/^[A-Z_]{3,60}$/.test(rest[1]))))
+   throw Error('Usage: npm run batch:run -- <absolute-batch-plan.json> [--confirm-recovery <CLASS>]');
   if(!path.isAbsolute(arg1))throw Error('BATCH_PLAN_PATH_MUST_BE_ABSOLUTE');
   const p=JSON.parse(await readFile(arg1,'utf8')) as BatchPlan;
   if(!p||typeof p.batchId!=='string'||typeof p.project!=='string')
    throw Error('INVALID_BATCH_PLAN');
-  const s=await runApprovedBatch(p);
+  const s=await runApprovedBatch(p,undefined,{confirmRecovery:rest[1]});
   process.stdout.write(JSON.stringify({batchId:s.batchId,phase:s.phase,
    accepted:s.accepted.map(x=>x.trancheId),trancheIndex:s.trancheIndex,
    executions:s.executionCount,reason:s.reason??null},null,2)+'\n');
   if(s.phase!=='COMPLETE')process.exitCode=2;
+  return;
+ }
+ if(verb==='continuation'){
+  // Usage: continuation <absolute-registered-plan.json> [--confirm-recovery <CLASS>]
+  const rest=process.argv.slice(4);
+  if(!arg1||!path.isAbsolute(arg1))throw Error('Usage: tsx src/batch-cli.ts continuation <absolute-plan.json> [--confirm-recovery <CLASS>]');
+  let confirm:string|undefined;
+  if(rest.length){if(rest.length!==2||rest[0]!=='--confirm-recovery'||!/^[A-Z_]{3,60}$/.test(rest[1]))throw Error('INVALID_CONTINUATION_ARGUMENTS');confirm=rest[1];}
+  const p=JSON.parse(await readFile(arg1,'utf8')) as BatchPlan;
+  if(!p||typeof p.batchId!=='string'||typeof p.project!=='string')throw Error('INVALID_BATCH_PLAN');
+  const decision=await inspectContinuation(p,confirm);
+  process.stdout.write(JSON.stringify({batchId:p.batchId,project:p.project,...decision},null,2)+'\n');
+  if(!decision.launcherAllowed)process.exitCode=3;
   return;
  }
  if(verb==='schedule-next'){
@@ -42,11 +77,16 @@ async function main(){
   const plan=JSON.parse(await readFile(path.join(proofDirectory,'frozen-plan.json'),'utf8')) as BatchPlan;
   const current=plan.tranches[s.trancheIndex]?.id??null;
   const reason=s.reason??'';
-  const reasonClass=reason.includes('AUTHORITY')?'AUTHORITY':reason.includes('BUDGET')?'BUDGET':
+  // Executor holds are classified by their own evidence-based class first, so
+  // substrings such as AUTHORITY/VERIFICATION inside a class name cannot misroute them.
+  const executor=parseExecutorBlockedReason(reason);
+  const reasonClass=executor?'EXECUTOR_'+executor.failureClass:reason.includes('AUTHORITY')?'AUTHORITY':reason.includes('BUDGET')?'BUDGET':
    reason.includes('UNKNOWN')||reason.includes('UNRESOLVED')?'UNKNOWN':
    reason.includes('VERIFICATION')||reason.includes('INFRASTRUCTURE')?'INFRASTRUCTURE':
    s.phase==='FAIL'?'PRODUCT_DEFECT':s.phase==='HOLD'?'HOLD':'NONE';
+  const continuation=await inspectContinuation(plan);
   const nextAllowedAction=s.phase==='COMPLETE'||s.phase==='FAIL'?'NONE':
+   executor?continuation.nextAction:
    reasonClass==='AUTHORITY'?'OWNER_AUTHORIZATION_REQUIRED':
    reasonClass==='INFRASTRUCTURE'?'RETRY_VERIFICATION':
    reasonClass==='UNKNOWN'?'HOLD':'REVIEW_STATUS';
@@ -59,7 +99,7 @@ async function main(){
    reasonClass,reason,nextAllowedAction,
    deadline:new Date(new Date(s.startedAt).getTime()+plan.maxDurationSeconds*1000).toISOString(),
    evidenceRefs:s.accepted.flatMap(x=>x.evidenceRefs)});
-  process.stdout.write(JSON.stringify({...s,...projection},null,2)+'\n');
+  process.stdout.write(JSON.stringify({...s,...projection,continuation},null,2)+'\n');
   return;
  }
  if(verb==='attach-info'){

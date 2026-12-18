@@ -58,3 +58,9 @@ test("readiness rejects wrong continuation manifest rather than falling back to 
  try{await f.put(f.manifestRel,{...f.manifest,batchId:"wrong"},false);await assert.rejects(()=>validateReadinessReceipt(f.p,f.root,f.now),/READINESS_ARTIFACT_MANIFEST_DRIFT/);}
  finally{await rm(f.root,{recursive:true,force:true});}
 });
+test('continuation receipt that expires before resume is rejected',async()=>{
+ const f=await fixture(true);try{await validateReadinessReceipt(f.p,f.root,f.now);await assert.rejects(()=>validateReadinessReceipt(f.p,f.root,new Date(Date.parse(f.receipt.expiresAt)+1)),/READINESS_RECEIPT_INVALID/);}finally{await rm(f.root,{recursive:true,force:true});}
+});
+test('continuation accepts a refreshed valid readiness receipt',async()=>{
+ const f=await fixture(true);try{const resume=new Date(Date.parse(f.receipt.expiresAt)+1000);const refreshed={...f.receipt,createdAt:new Date(resume.getTime()-1000).toISOString(),expiresAt:new Date(resume.getTime()+60000).toISOString()};await f.put(f.receiptRel,refreshed,false);await validateReadinessReceipt(f.p,f.root,resume);}finally{await rm(f.root,{recursive:true,force:true});}
+});
