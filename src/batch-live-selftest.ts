@@ -16,18 +16,6 @@ async function command(cwd:string,exe:string,args:string[]){
   child.on('close',c=>c===0?resolve(out.trim()):reject(Error(exe+' '+args.join(' ')+' '+err)));
  });
 }
-test('usage receipt re-entry is idempotent only for the exact durable operation',async()=>{
- const root=await mkdtemp(path.join(os.tmpdir(),'gacm-usage-receipt-'));
- try{
-  const {writeUsageReceiptOnce}=await import('./batch-live.js');
-  const file=path.join(root,'receipt.json');
-  const receipt={schema:'GACM_CODEX_USAGE_V1' as const,planDigest:'a'.repeat(64),runId:'batch-T1-1',operationId:'b'.repeat(64),model:'gpt-5.6-luna',effort:'medium',dispatchAttempted:true as const,reportedTokens:null,tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING' as const,maxExternalProviderSpendUsd:0};
-  await writeUsageReceiptOnce(file,receipt);
-  await writeUsageReceiptOnce(file,receipt);
-  await writeFile(file,JSON.stringify({...receipt,operationId:'c'.repeat(64)}));
-  await assert.rejects(writeUsageReceiptOnce(file,receipt),/USAGE_RECEIPT_IDENTITY_CONFLICT/);
- }finally{await rm(root,{recursive:true,force:true});}
-});
 test('real adapter runs signed 3-tranche local Git batch, failed audit then repair then advance',async()=>{
  const inherited=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(GACM_|PRYSM_GACM_|GIT_CONFIG_)/i.test(k)));
  for(const key of Object.keys(inherited))delete process.env[key];
@@ -87,7 +75,8 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  process.env.GACM_BATCH_APPROVAL_DIR=approvalDir;
  process.env.GACM_BATCH_CONTRACT_DIR=checks;
  process.env.GACM_BATCH_RECIPE_DIR=recipes;
- const {PROJECTS}=await import('./config.js');
+ const {PROJECTS,CODEX_CLI_JS}=await import('./config.js');
+ assert.equal(CODEX_CLI_JS,fake,'SYNTHETIC_FIXTURE_EXECUTOR_IDENTITY_MISMATCH: refusing any real Codex dispatch');
  PROJECTS.sandbox.root=source;PROJECTS.sandbox.expectedRemote=bare;
  PROJECTS.sandbox.proofRoot=proof;PROJECTS.sandbox.executionRoot=execRoot;
  PROJECTS.gacm.proofRoot=proof;
@@ -343,5 +332,19 @@ test('C3.1 binds proof across restart, suppresses Node warnings and rejects othe
   await assert.rejects(recordBefore(b,'DISPATCH',digest,run),/CANDIDATE_DRIFT/);
   await writeFile(result.file,'{}');await assert.rejects(readBefore(b,result.sha256),/DIGEST_DRIFT/);
   await writeFile(file,source+'\n');await assert.rejects(recordBefore(b,'DISPATCH',digest,run),/EXTERNAL_INPUT_DRIFT/);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+// Keep the pure receipt test after the fixture that binds the inert CLI; importing the adapter caches its config.
+test('usage receipt re-entry is idempotent only for the exact durable operation',async()=>{
+ const root=await mkdtemp(path.join(os.tmpdir(),'gacm-usage-receipt-'));
+ try{
+  const {writeUsageReceiptOnce}=await import('./batch-live.js');
+  const file=path.join(root,'receipt.json');
+  const receipt={schema:'GACM_CODEX_USAGE_V1' as const,planDigest:'a'.repeat(64),runId:'batch-T1-1',operationId:'b'.repeat(64),model:'gpt-5.6-luna',effort:'medium',dispatchAttempted:true as const,reportedTokens:null,tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING' as const,maxExternalProviderSpendUsd:0};
+  await writeUsageReceiptOnce(file,receipt);
+  await writeUsageReceiptOnce(file,receipt);
+  await writeFile(file,JSON.stringify({...receipt,operationId:'c'.repeat(64)}));
+  await assert.rejects(writeUsageReceiptOnce(file,receipt),/USAGE_RECEIPT_IDENTITY_CONFLICT/);
  }finally{await rm(root,{recursive:true,force:true});}
 });
