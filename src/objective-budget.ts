@@ -1,26 +1,48 @@
 /** Objective-family continuation accounting under the existing native project
  * or exclusive lock. No new attempt counters, signatures or lock roots. */
 import {createHash} from 'node:crypto';
-import {readFile,readdir,lstat} from 'node:fs/promises';
+import {readFile,readdir,lstat,realpath} from 'node:fs/promises';
 import path from 'node:path';
+import {normalizeProjectRemote,sameProjectRemote} from './project-authority-registry.js';
 import {canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
 export type ObjectiveBudget={schema:'GACM_OBJECTIVE_BUDGET_V1';familyId:string;maxTotalExecutions:number;priorBatchIds:string[]};
-const hash=(v:string)=>createHash('sha256').update(v).digest('hex');
+const hash=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const safe=/^[A-Za-z0-9._-]{3,120}$/;
 export function objectiveFamilyId(p:Pick<BatchPlan,'project'|'repository'|'originalObjective'>){
  if(!p.originalObjective?.trim())throw Error('OBJECTIVE_FAMILY_ORIGINAL_OBJECTIVE_REQUIRED');
- return hash(canonical({project:p.project,repository:p.repository.toLowerCase().replace(/\.git$/,''),originalObjective:p.originalObjective.trim()}));
+ return hash(canonical({project:p.project,repository:normalizeProjectRemote(p.repository),originalObjective:p.originalObjective.trim()}));
 }
 export function assertObjectiveBudget(p:BatchPlan){
  const b=p.objectiveBudget;if(!b||b.schema!=='GACM_OBJECTIVE_BUDGET_V1'||b.familyId!==objectiveFamilyId(p)||!Number.isSafeInteger(b.maxTotalExecutions)||b.maxTotalExecutions<p.maxExecutions||b.maxTotalExecutions>100||!Array.isArray(b.priorBatchIds)||b.priorBatchIds.some(id=>typeof id!=='string'||!safe.test(id)||id===p.batchId)||new Set(b.priorBatchIds).size!==b.priorBatchIds.length)throw Error('OBJECTIVE_BUDGET_REQUIRED_OR_INVALID');
  return b;
 }
-async function readExact(file:string){const st=await lstat(file);if(!st.isFile()||st.isSymbolicLink())throw Error('OBJECTIVE_PROOF_PATH_DENIED');return JSON.parse(await readFile(file,'utf8'));}
+const pathKey=(v:string)=>process.platform==='win32'?path.resolve(v).toLowerCase():path.resolve(v);
+async function readExactBytes(file:string){
+ const st=await lstat(file);
+ if(!st.isFile()||st.isSymbolicLink()||pathKey(await realpath(file))!==pathKey(file))throw Error('OBJECTIVE_PROOF_PATH_DENIED');
+ return readFile(file);
+}
+async function readExact(file:string){return JSON.parse((await readExactBytes(file)).toString('utf8'));}
+async function requireContinuationParents(p:BatchPlan,proof:string,known:Set<string>){
+ if(!p.continuation)return;
+ const refs=[{file:p.continuation.parentStatePath,digest:p.continuation.parentStateSha256}];
+ if(p.continuation.priorContinuation)refs.push({file:p.continuation.priorContinuation.statePath,digest:p.continuation.priorContinuation.stateSha256});
+ for(const ref of refs){
+  if(typeof ref.file!=='string'||!path.isAbsolute(ref.file)||!/^[a-f0-9]{64}$/.test(ref.digest))throw Error('OBJECTIVE_CONTINUATION_PARENT_REFERENCE_INVALID');
+  const parts=path.relative(proof,path.resolve(ref.file)).split(path.sep);
+  const id=parts[0]?.startsWith('BATCH-')?parts[0].slice(6):'';
+  if(parts.length!==3||!safe.test(id)||parts[1]!=='state'||parts[2]!==id+'.json'||pathKey(ref.file)!==pathKey(path.join(proof,'BATCH-'+id,'state',id+'.json')))throw Error('OBJECTIVE_CONTINUATION_PARENT_SCOPE_DENIED');
+  if(!known.has(id))throw Error('OBJECTIVE_CONTINUATION_PARENT_OMITTED:'+id);
+  if(hash(await readExactBytes(ref.file))!==ref.digest)throw Error('OBJECTIVE_CONTINUATION_PARENT_DIGEST_DRIFT:'+id);
+ }
+}
 export async function readObjectiveBudget(p:BatchPlan,root:string,ownExecutions=0){
  const b=assertObjectiveBudget(p),proof=path.join(root,'proof'),plans=path.join(root,'plans');
+ if(!path.isAbsolute(root)||!Number.isSafeInteger(ownExecutions)||ownExecutions<0||ownExecutions>p.maxExecutions)throw Error('OBJECTIVE_CURRENT_EXECUTION_COUNT_OR_ROOT_INVALID');
  const known=new Set(b.priorBatchIds);
+ await requireContinuationParents(p,proof,known);
  let priorExecutions=0;
- const families:Record<string,number>={};
+ const families:Record<string,number>=Object.create(null);
  for(const name of await readdir(plans)){if(!name.endsWith('.json')||name===p.batchId+'.json')continue;
   // Native registered plans only; readiness documents never qualify as plans.
   const rec=await readExact(path.join(plans,name));if(rec?.schema!=='GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1'||rec.project!==p.project)continue;
@@ -33,14 +55,15 @@ export async function readObjectiveBudget(p:BatchPlan,root:string,ownExecutions=
  }
  for(const id of b.priorBatchIds){
   const record=await readExact(path.join(plans,id+'.json')) as BatchPlan;
-  if(record.batchId!==id||record.project!==p.project||record.repository.toLowerCase().replace(/\.git$/,'')!==p.repository.toLowerCase().replace(/\.git$/,'')||record.approval.frozenDigest!==frozenDigest(record))throw Error('OBJECTIVE_PARENT_PLAN_IDENTITY_DRIFT:'+id);
+  if(record.batchId!==id||record.project!==p.project||!sameProjectRemote(record.repository,p.repository)||record.approval.frozenDigest!==frozenDigest(record))throw Error('OBJECTIVE_PARENT_PLAN_IDENTITY_DRIFT:'+id);
   const frozen=await readExact(path.join(proof,'BATCH-'+id,'frozen-plan.json')) as BatchPlan;
   const state=await readExact(path.join(proof,'BATCH-'+id,'state',id+'.json')) as BatchState;
-  if(frozenDigest(frozen)!==record.approval.frozenDigest||state.frozenDigest!==record.approval.frozenDigest||state.batchId!==id||!Number.isSafeInteger(state.executionCount)||state.executionCount<0||!['COMPLETE','FAIL','HOLD'].includes(state.phase)||state.inFlight)throw Error('OBJECTIVE_PARENT_STATE_NOT_RECONCILED:'+id);
+  if(frozenDigest(frozen)!==record.approval.frozenDigest||frozen.approval.frozenDigest!==record.approval.frozenDigest||state.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||state.frozenDigest!==record.approval.frozenDigest||state.batchId!==id||!Number.isSafeInteger(state.executionCount)||state.executionCount<0||state.executionCount>record.maxExecutions||!['COMPLETE','FAIL','HOLD'].includes(state.phase)||state.inFlight)throw Error('OBJECTIVE_PARENT_STATE_NOT_RECONCILED:'+id);
   if(record.objectiveBudget&&(record.objectiveBudget.familyId!==b.familyId||record.objectiveBudget.maxTotalExecutions!==b.maxTotalExecutions||record.objectiveBudget.priorBatchIds.some(parent=>!known.has(parent))))throw Error('OBJECTIVE_FAMILY_OR_BUDGET_DRIFT:'+id);
   priorExecutions+=state.executionCount;for(const [family,count] of Object.entries(state.familyAttempts??{})){if(!Number.isSafeInteger(count)||count<0)throw Error('OBJECTIVE_REPAIR_LEDGER_INVALID');families[family]=(families[family]??0)+count;}
  }
- if(priorExecutions+ownExecutions>=b.maxTotalExecutions)throw Error('OBJECTIVE_EXECUTION_BUDGET_EXHAUSTED');
+ // At zero remaining, already-executed evidence may still be verified. The coordinator guards every new dispatch with the signed maxExecutions bound.
+ if(priorExecutions+ownExecutions>b.maxTotalExecutions)throw Error('OBJECTIVE_EXECUTION_BUDGET_EXHAUSTED');
  if(Object.values(families).some(n=>n>=3))throw Error('OBJECTIVE_THREE_FAILURE_DIAGNOSIS_RESET_REQUIRED');
  if(priorExecutions+p.maxExecutions>b.maxTotalExecutions)throw Error('OBJECTIVE_CONTINUATION_EXCEEDS_REMAINING_ATTEMPTS');
  return {familyId:b.familyId,priorExecutions,priorRepairFamilies:families,remaining:b.maxTotalExecutions-priorExecutions-ownExecutions};

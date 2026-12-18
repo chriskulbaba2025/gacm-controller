@@ -50,8 +50,11 @@ export function assertGitHubRemote(remote: string): void {
   if (typeof remote !== "string" || !gitHubRemote.test(remote) ||
     /\/(?:\.|\.\.)(?:\.git)?$/.test(remote)) throw Error("ATTACHMENT_GITHUB_REMOTE_REQUIRED");
 }
+export function normalizeProjectRemote(remote:string):string {
+  return remote.trim().replace(/\.git$/i,"").toLowerCase();
+}
 export function sameProjectRemote(a: string, b: string): boolean {
-  return a.trim().replace(/\.git$/i,"").toLowerCase() === b.trim().replace(/\.git$/i,"").toLowerCase();
+  return normalizeProjectRemote(a) === normalizeProjectRemote(b);
 }
 const pathKey = (v: string) => process.platform === "win32" ? path.resolve(v).toLowerCase() : path.resolve(v);
 function samePath(a: string,b: string): boolean { return pathKey(a)===pathKey(b); }

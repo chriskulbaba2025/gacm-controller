@@ -44,6 +44,7 @@ export type BatchPlan = {
   executionKind?:'DETERMINISTIC_IDENTITY_V1';
   preparationProtocol?:'GACM_CANONICAL_PREPARATION_V1';
   objectiveBudget?:import('./objective-budget.js').ObjectiveBudget;
+  continuation?: {schema:string;parentStatePath:string;parentStateSha256:string;priorContinuation?:{statePath:string;stateSha256:string};verifiedHandoff?:unknown};
   originalObjective?: string; requiredCriteria?: string[];
   projectAttachmentDigest?: string; governanceCommit?: string; governanceDigest?: string;
   businessDispatch?: 'BUSINESS_MCP_V1';
@@ -217,25 +218,35 @@ export function assertPlan(plan:BatchPlan):void {
 }
 export class JsonBatchStateStore {
   constructor(private readonly directory:string){}
-  private filename(batchId:string){return path.join(this.directory,batchId+'.json');}
+  private filename(batchId:string){
+    if(typeof batchId!=='string'||!/^[A-Za-z0-9._-]{3,120}$/.test(batchId)||/^\.+$/.test(batchId)||batchId.endsWith('.')||/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(batchId))throw Error('INVALID_BATCH_STATE_ID');
+    return path.join(this.directory,batchId+'.json');
+  }
   async load(batchId:string):Promise<BatchState|null>{
     try{return JSON.parse(await readFile(this.filename(batchId),'utf8')) as BatchState;}
     catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
   }
   async save(state:BatchState):Promise<void>{
-    await mkdir(this.directory,{recursive:true});
     const target=this.filename(state.batchId);
+    await mkdir(this.directory,{recursive:true});
     const tmp=target+'.tmp-'+process.pid+'-'+createHash('sha256').update(state.inFlight?.operationId||state.phase).digest('hex').slice(0,10);
     // `canonical` is the approval/digest serializer. It intentionally emits
     // deterministic text for every value, but `undefined` is not valid JSON.
     // Persist state through the JSON serializer so optional fields are omitted
     // and the native status reader can always reload terminal state.
-    await writeFile(tmp,JSON.stringify(state,null,2)+'\n',{encoding:'utf8',flag:'wx'});
+    const file=await open(tmp,'wx');
+    try{await file.writeFile(JSON.stringify(state,null,2)+'\n',{encoding:'utf8'});await file.sync();}
+    finally{await file.close();}
     await rename(tmp,target);
+    // POSIX directory sync orders the acknowledged rename. Windows directory
+    // handle sync is not universally supported; power-loss qualification is separate.
+    if(process.platform!=='win32'){
+      const directory=await open(this.directory,'r');try{await directory.sync();}finally{await directory.close();}
+    }
   }
   async withLock<T>(batchId:string,fn:()=>Promise<T>):Promise<T>{
-    await mkdir(this.directory,{recursive:true});
     const name=this.filename(batchId)+'.lock';
+    await mkdir(this.directory,{recursive:true});
     const handle=await open(name,'wx');
     try{return await fn();} finally {await handle.close();await rm(name);}
   }
