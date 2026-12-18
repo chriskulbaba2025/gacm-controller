@@ -9,7 +9,7 @@ import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type B
   type Candidate,type FrozenTranche,type ExecutionReceipt,type VerificationReceipt} from './batch-coordinator.js';
 import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,executionBusy} from './execution-lock.js';
 import {verifierFailureDetail,classifyVerifierFailure,type VerifierFailureClass} from './verifier-diagnostics.js';
-import {verifierScratch,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierIntegrityReason,assertDeclaredNpmInputs} from './verifier-integrity.js';
+import {verifierScratch,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierIntegrityReason,assertDeclaredNpmInputs,assertVerifierIntegrityAdmission} from './verifier-integrity.js';
 import {DependencySnapshotCache} from './dependency-snapshot.js';
 import {resolveBuilderAuthorityContext,formatBuilderAuthorityContext,builderAuthorityManifest,type BuilderAuthorityContext} from './builder-authority-context.js';
 import {validateContextSources,contextFailureSummary,safeContextPath} from './context-integrity.js';
@@ -408,6 +408,10 @@ export class LiveAdapters implements BatchAdapters{
    }
   }
   await this.identity();
+  // Catch known deterministic verifier integrity failures before consuming a builder attempt.
+  const verifierCandidate=await snapshot(this.worktree,p.startSha);
+  for(const t of p.tranches){const contract=await this.contract(t);await verifyExternalInputs(contract.checks);
+   for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);await assertVerifierIntegrityAdmission(c,verifierCandidate.names,{root:this.worktree,startSha:p.startSha});}}
   await validateContextSources(p,s,this.worktree);
   if(nativeExecutorContextArgs(p).length){
    const bundle=await resolveBuilderAuthorityContext(authority.commit,async endpoint=>{
@@ -932,6 +936,19 @@ export async function continuationReadinessCurrent(p:BatchPlan):Promise<boolean>
  }catch{return false;}
 }
 const launchReceiptPath=(root:string,p:BatchPlan)=>path.join(root,'plans',p.batchId+'.launch-checklist.json');
+/** Common pre-sign and dispatch gate. Validates every frozen contract on the exact signed workspace; never trusts a project probe's PASS alone. */
+export async function assertLaunchVerifierIntegrity(p:BatchPlan,contractRoot:string,workspace:string){
+ const before=await snapshot(workspace,p.startSha);
+ for(const t of p.tranches){
+  if(!safeId.test(t.id))throw Error('CHECK_CONTRACT_UNAVAILABLE');
+  const contract=JSON.parse(await readFile(path.join(contractRoot,t.id+'.json'),'utf8')) as CheckContract;
+  checkContract(contract);if(sha(canonical(contract))!==t.verificationContractDigest)throw Error('CHECK_CONTRACT_DRIFT');
+  if(p.verifierInputPolicy&&contract.checks.some(c=>!c.inputFiles?.length))throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');
+  await verifyExternalInputs(contract.checks);
+  for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
+ }
+ if((await snapshot(workspace,p.startSha)).digest!==before.digest)throw Error('LAUNCH_VERIFIER_INTEGRITY_CANDIDATE_DRIFT');
+}
 async function launchContext(p:BatchPlan,root:string){
  assertPlan(p);
  if(p.projectAttachmentDigest){const a=await readCanonicalAuthority(attachedBatchStorage().authority);if(a.commit!==p.governanceCommit||a.digest!==p.governanceDigest)throw Error('ATTACHED_GOVERNANCE_SCOPE_DRIFT');}
@@ -948,6 +965,7 @@ async function launchContext(p:BatchPlan,root:string){
  if(remoteHead.split(/\s+/)[0]!==authority.commit||(p.governanceCommit!==undefined&&p.governanceCommit!==authority.commit)||(p.governanceDigest!==undefined&&p.governanceDigest!==authority.digest))throw Error('LAUNCH_GOVERNANCE_CURRENTNESS_HOLD');
  await validateSignedExistingWorkspace(p);
  const candidate=await assertSignedWorkspaceBaseline(p,{lastCandidate:null},p.existingWorkspace.workspacePath);
+ await assertLaunchVerifierIntegrity(p,path.join(root,'contracts'),p.existingWorkspace.workspacePath);
  return {controllerSha,info,cfg,authorityPath,authorityDigest:authority.digest,candidate};
 }
 async function launchEnvironment(p:BatchPlan){
@@ -1028,7 +1046,7 @@ export async function qualifyStandingLaunch(p:BatchPlan,root:string){
 }
 
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
-export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean;confirmRecovery?:string}={}):Promise<BatchState>{
+export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean;confirmRecovery?:string;onProgress?:(event:import("./batch-coordinator.js").BatchProgress)=>void}={}):Promise<BatchState>{
  assertPlan(plan);
  const cfg=batchProjectConfig(plan.project,plan);
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
@@ -1079,7 +1097,7 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   if(current===null)await writeFile(planFile,body,{flag:'wx'});
   const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
   const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
-  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory)).run(plan,{confirmRecovery:options.confirmRecovery});}
+  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery});}
   finally{await adapter.closeDependencyCache();}
  }finally{await release();}
 }

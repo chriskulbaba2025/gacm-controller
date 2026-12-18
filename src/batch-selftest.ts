@@ -49,6 +49,12 @@ test('three tranches, same worktree, proof and advancement',async()=>{
  assert.deepEqual(s.accepted.map(x=>x.trancheId),['T1','T2','T3']);
  assert.deepEqual(events.filter(x=>x.startsWith('T')),['T1:1:NEW','T2:1:same-worktree','T3:1:same-worktree']);
 });
+test('progress reports persisted acceptance before actual next dispatch, never calls an accepted tranche RUNNING again',async()=>{
+ const p=plan(2),dir=await mkdtemp(path.join(os.tmpdir(),'gacm-progress-')),store=new JsonBatchStateStore(dir),events:string[]=[];
+ const api=adapters({},events);const progress:import('./batch-coordinator.js').BatchProgress[]=[];
+ const runner=new BatchCoordinator(api,store,undefined,e=>{progress.push(e);events.push(e.phase+':'+e.trancheId);});
+ try{const s=await runner.run(p);assert.equal(s.phase,'COMPLETE');assert.deepEqual(progress.map(e=>[e.phase,e.trancheId,e.accepted]),[['RUNNING','T1',0],['PASS','T1',1],['RUNNING','T2',1],['PASS','T2',2]]);assert.ok(events.indexOf('PASS:T1')<events.indexOf('RUNNING:T2'));assert.equal(progress[1].nextTrancheId,'T2');assert.equal(progress[3].nextTrancheId,undefined);await runner.run(p);assert.equal(progress.length,4);}finally{await import('node:fs/promises').then(x=>x.rm(dir,{recursive:true,force:true}));}
+});
 test('terminal state serialization is valid JSON and status reloads',async()=>{
  const directory=await mkdtemp(path.join(os.tmpdir(),'gacm-status-'));
  const store=new JsonBatchStateStore(directory);

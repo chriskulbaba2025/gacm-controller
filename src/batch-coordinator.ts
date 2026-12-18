@@ -235,9 +235,12 @@ export class JsonBatchStateStore {
     try{return await fn();} finally {await handle.close();await rm(name);}
   }
 }
+export type BatchProgress = Readonly<{batchId:string;trancheId:string;accepted:number;total:number;phase:"RUNNING"|"PASS"|"HOLD"|"FAIL";nextTrancheId?:string;attempt?:number;reason?:string}>;
 export class BatchCoordinator {
   constructor(private readonly adapters:BatchAdapters,private readonly store:JsonBatchStateStore,
-    private readonly now:()=>Date=()=>new Date()){}
+    private readonly now:()=>Date=()=>new Date(),private readonly onProgress?:(event:BatchProgress)=>void){}
+  // Progress is informational only: no UI callback can grant authority or change a durable outcome.
+  private progress(event:BatchProgress){try{this.onProgress?.(Object.freeze(event));}catch{/* preserve the native state and outcome */}}
   private expired(plan:BatchPlan,state:BatchState):boolean{
     return this.now().getTime()-Date.parse(state.startedAt)>=plan.maxDurationSeconds*1000;
   }
@@ -257,7 +260,8 @@ export class BatchCoordinator {
     if(s.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||s.batchId!==plan.batchId||s.frozenDigest!==digest)
       throw Error('BATCH_IDENTITY_OR_CONTRACT_DRIFT');
     const stop=async(reason:string,phase:'HOLD'|'FAIL'='HOLD')=>{
-      s.phase=phase;s.reason=reason;await this.store.save(s);return s;
+      s.phase=phase;s.reason=reason;await this.store.save(s);
+      this.progress({batchId:s.batchId,trancheId:plan.tranches[s.trancheIndex]?.id??"terminal",accepted:s.accepted.length,total:plan.tranches.length,phase,reason});return s;
     };
   if(s.phase==='COMPLETE'||s.phase==='FAIL')return s;
   // Older persisted H stops may still carry an executed in-flight receipt.
@@ -288,6 +292,7 @@ export class BatchCoordinator {
     s.accepted.push({trancheId:tranche.id,runId:receipt.runId,workspaceId:candidate.workspaceId,changeDigest:candidate.changeDigest,evidenceRefs:refs});
     s.trancheIndex++;s.phase=s.trancheIndex===plan.tranches.length?'COMPLETE':'PENDING';delete s.reason;
     await this.store.save(s);
+    this.progress({batchId:s.batchId,trancheId:tranche.id,accepted:s.accepted.length,total:plan.tranches.length,phase:'PASS',nextTrancheId:plan.tranches[s.trancheIndex]?.id});
   };
   if(s.inFlight?.receipt?.status==='EXECUTED'){
     const tranche=plan.tranches.find(t=>t.id===s.inFlight?.trancheId);
@@ -428,6 +433,7 @@ export class BatchCoordinator {
         s.intents.push({operationId:opId,trancheId:tranche.id,kind:'BUILDER',model:executor.model,effort:executor.reasoningEffort,escalated:executor.escalated});
         s.attempts[tranche.id]=attempt;s.executionCount++;s.reservedSpendUsd+=estimate;
         await this.store.save(s);
+        this.progress({batchId:s.batchId,trancheId:tranche.id,accepted:s.accepted.length,total:plan.tranches.length,phase:"RUNNING",attempt});
         const mode:ExecutionMode=recoveringExecutor&&attempt>1?'EXECUTOR_RECOVERY':
           attempt>1?'INDEPENDENT_CHECK_REPAIR':'INITIAL_BUILD';
         const receipt=await this.adapters.execute(plan,tranche,attempt,opId,s.lastCandidate,mode,

@@ -80,10 +80,8 @@ export async function verifierScratch(kind:'probe'|'frozen'):Promise<string>{
  return mkdtemp(path.join(dir,'run-'));
 }
 
-/** Run the frozen control in a disposable copy. Never swap files in the
- * candidate. The copy must contain physical parents and regular target files.
- * A failed copy or unsupported filesystem fails closed. */
-export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonly string[],d:FrozenControlDeps):Promise<FrozenControlResult>{
+/** The same deterministic prerequisites used by admission and by the actual frozen control. */
+export async function inspectFrozenVerifierInputs(c:IntegrityCheck,modified:readonly string[],d:Pick<FrozenControlDeps,'root'|'startSha'|'baseline'>):Promise<FrozenControlResult|{status:'READY';baselines:Array<{name:string;bytes:Buffer}>}>{
  if(c.args.some(a=>path.isAbsolute(a)||path.win32.isAbsolute(a)||a.split(/[\\/]/).includes('..')))
   return {status:'NOT_RUNNABLE',reason:'VERIFIER_ARGUMENT_OUTSIDE_ISOLATED_WORKSPACE'};
  const baselineOf=d.baseline??((n:string)=>gitBaselineBytes(d.root,d.startSha,n));
@@ -104,6 +102,23 @@ export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonl
   if(!bytes)return {status:'NO_BASELINE',file:name,reason:'VERIFIER_INPUT_AUTHORED_BY_BUILDER'};
   baselines.push({name,bytes});
  }
+ return {status:'READY',baselines};
+}
+
+export async function assertVerifierIntegrityAdmission(c:IntegrityCheck,changed:readonly string[],d:Pick<FrozenControlDeps,'root'|'startSha'|'baseline'>):Promise<void>{
+ const modified=builderModifiedVerifierInputs(c,changed);
+ if(!modified.length)return;
+ const result=await inspectFrozenVerifierInputs(c,modified,d);
+ if(result.status!=='READY')throw Error(verifierIntegrityReason(c.id,modified,result));
+}
+
+/** Run the frozen control in a disposable copy. Never swap files in the
+ * candidate. The copy must contain physical parents and regular target files.
+ * A failed copy or unsupported filesystem fails closed. */
+export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonly string[],d:FrozenControlDeps):Promise<FrozenControlResult>{
+ const eligibility=await inspectFrozenVerifierInputs(c,modified,d);
+ if(eligibility.status!=='READY')return eligibility;
+ const {baselines}=eligibility;
  const before=await d.digest();
  if(before!==d.candidateDigest)throw Error('VERIFIER_CONTROL_CANDIDATE_DRIFT');
  const scratch=await verifierScratch('frozen');

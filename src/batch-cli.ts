@@ -30,14 +30,16 @@ async function main(){
  const [verb,arg1,arg2]=process.argv.slice(2);
  if(verb==='run'){
   // Usage: run <absolute-plan.json> [--confirm-recovery <CLASS>]  (Charter E: governed recovery)
-  const rest=process.argv.slice(4);
+  const args=process.argv.slice(4),progress=args.includes("--progress");
+  const rest=args.filter(x=>x!=="--progress");
+  if(args.filter(x=>x==="--progress").length>1)throw Error("DUPLICATE_PROGRESS_FLAG");
   if(!arg1||(rest.length&&(rest.length!==2||rest[0]!=='--confirm-recovery'||!/^[A-Z_]{3,60}$/.test(rest[1]))))
    throw Error('Usage: npm run batch:run -- <absolute-batch-plan.json> [--confirm-recovery <CLASS>]');
   if(!path.isAbsolute(arg1))throw Error('BATCH_PLAN_PATH_MUST_BE_ABSOLUTE');
   const p=JSON.parse(await readFile(arg1,'utf8')) as BatchPlan;
   if(!p||typeof p.batchId!=='string'||typeof p.project!=='string')
    throw Error('INVALID_BATCH_PLAN');
-  const s=await runApprovedBatch(p,undefined,{confirmRecovery:rest[1]});
+  const s=await runApprovedBatch(p,undefined,{confirmRecovery:rest[1],onProgress:progress?e=>{const label="["+e.phase+"] "+e.batchId+" | "+e.trancheId+" | "+e.accepted+"/"+e.total+" accepted";const detail=e.phase==="PASS"?(e.nextTrancheId?" | next: "+e.nextTrancheId+" (pending admission)":" | all tranches accepted"):e.phase==="RUNNING"?" | attempt "+e.attempt:" | "+JSON.stringify(e.reason);process.stdout.write(label+detail+"\n");}:undefined});
   process.stdout.write(JSON.stringify({batchId:s.batchId,phase:s.phase,
    accepted:s.accepted.map(x=>x.trancheId),trancheIndex:s.trancheIndex,
    executions:s.executionCount,reason:s.reason??null},null,2)+'\n');

@@ -47,7 +47,7 @@ try{
  }
  # Admission, signature, currentness, proof/replay, budget and scope are checked
  # by the existing native runner, not by process-list heuristics.
- $runArgs=@('--import','tsx','src/batch-cli.ts','run',$Plan)
+ $runArgs=@('--import','tsx','src/batch-cli.ts','run',$Plan,'--progress')
  if($ConfirmRecovery){$runArgs+=@('--confirm-recovery',$ConfirmRecovery)}
  & node @runArgs
  $code=$LASTEXITCODE
