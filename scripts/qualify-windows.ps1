@@ -80,7 +80,16 @@ if ($trackedTests.Count -lt 43 -or $trackedTests.Count -ne $actualTests.Count -o
 foreach ($testFile in $testFiles) {
   $name = [IO.Path]::GetFileNameWithoutExtension($testFile.Name)
   $relative = 'src/' + $testFile.Name
-  $results.Add((Invoke-LoggedCommand $name 'node' @('--import', 'tsx', $relative) $CandidatePath))
+  # These existing fixture suites inject inert children. Match the CI guard.
+  $previousCli = $env:PRYSM_GACM_CODEX_CLI_JS
+  try {
+    if ($name -in @('prysm-candidate-binding-selftest','integrated-launch-selftest')) {
+      $env:PRYSM_GACM_CODEX_CLI_JS = $nodeExe
+    }
+    $results.Add((Invoke-LoggedCommand $name $nodeExe @('--import', 'tsx', $relative) $CandidatePath))
+  } finally {
+    $env:PRYSM_GACM_CODEX_CLI_JS = $previousCli
+  }
 }
 
 $postHead = (& git -C $CandidatePath rev-parse HEAD).Trim()
