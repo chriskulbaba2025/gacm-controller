@@ -40,6 +40,22 @@ const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
 function eq(a:unknown,b:unknown){return canonical(a)===canonical(b);}
+/** A durable usage event is identified by the already-persisted coordinator operation.
+ * Re-entering that exact event is safe; any differing existing receipt is evidence
+ * of a conflicting effect or tampering and must never be replaced. */
+export type UsageReceipt={schema:'GACM_CODEX_USAGE_V1';planDigest:string;runId:string;operationId:string;model:string;effort:string;dispatchAttempted:true;reportedTokens:number|null;tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING';maxExternalProviderSpendUsd:number};
+export async function writeUsageReceiptOnce(file:string,receipt:UsageReceipt):Promise<string>{
+ const body=JSON.stringify(receipt)+'\n';
+ try{await writeFile(file,body,{flag:'wx'});return file;}catch(error){
+  if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+ }
+ const st=await lstat(file);
+ if(!st.isFile()||st.isSymbolicLink())throw Error('USAGE_RECEIPT_UNSAFE_EXISTING_PATH');
+ let existing:unknown;
+ try{existing=JSON.parse(await readFile(file,'utf8'));}catch{throw Error('USAGE_RECEIPT_INVALID_EXISTING_RECORD');}
+ if(!eq(existing,receipt))throw Error('USAGE_RECEIPT_IDENTITY_CONFLICT');
+ return file;
+}
 type CommandResult={code:number;stdout:string;stderr:string;termination?:"TIMEOUT"|"SIGNAL"|"SPAWN_ERROR"};
 function verifierEnvironment(){return Object.fromEntries(Object.entries(process.env).filter(([k])=>['PATH','PATHEXT','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME'].includes(k.toUpperCase())));}
 // Suppress Node runtime warnings at their source for both C3.1 runs.
@@ -610,7 +626,7 @@ export class LiveAdapters implements BatchAdapters{
      '--output-last-message',finalFile,this.builderAuthority?'-':prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining),process.env,this.builderAuthority?prompt:undefined);
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
   const tokens=[...(r.stdout+'\n'+r.stderr).matchAll(/^tokens used\s*\r?\n\s*([0-9,]+)\s*$/gmi)].map(m=>Number(m[1].replaceAll(',',''))).filter(Number.isSafeInteger);
-  await writeFile(path.join(this.proof,runId+'-usage.json'),JSON.stringify({schema:'GACM_CODEX_USAGE_V1',planDigest:frozenDigest(p),runId,model:ex.model,effort:ex.reasoningEffort,dispatchAttempted:true,reportedTokens:tokens.length===1?tokens[0]:null,tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING',maxExternalProviderSpendUsd:p.maxProviderSpendUsd})+'\n',{flag:'wx'});
+   await writeUsageReceiptOnce(path.join(this.proof,runId+'-usage.json'),{schema:'GACM_CODEX_USAGE_V1',planDigest:frozenDigest(p),runId,operationId:op,model:ex.model,effort:ex.reasoningEffort,dispatchAttempted:true,reportedTokens:tokens.length===1?tokens[0]:null,tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING',maxExternalProviderSpendUsd:p.maxProviderSpendUsd});
   // Charter F: verify the CLI-reported model/effort for every executor (replayed against
   // 175 historical logs: 169/170 Luna + 5/5 Terra pass; the one miss is a simulated fixture).
   assertTerraCodexIdentity(r.stderr,ex.model,ex.reasoningEffort);
