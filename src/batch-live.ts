@@ -11,6 +11,7 @@ import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,ex
 import {verifierFailureDetail,classifyVerifierFailure,type VerifierFailureClass} from './verifier-diagnostics.js';
 import {verifierScratch,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierIntegrityReason,assertDeclaredNpmInputs} from './verifier-integrity.js';
 import {DependencySnapshotCache} from './dependency-snapshot.js';
+import {resolveBuilderAuthorityContext,formatBuilderAuthorityContext,builderAuthorityManifest,type BuilderAuthorityContext} from './builder-authority-context.js';
 import {validateContextSources,contextFailureSummary,safeContextPath} from './context-integrity.js';
 import {allowed,scopeChanges,scopeHandoff,verifyChecklistDestinations,normalizeChecklist} from './batch-scope-policy.js';
 import {ActionGate,recipeDigest,validateRecipe,type Recipe} from './batch-action-gate.js';
@@ -43,20 +44,20 @@ function verifierEnvironment(){return Object.fromEntries(Object.entries(process.
 export function cp03VerifierEnvironment():NodeJS.ProcessEnv {
  return {...verifierEnvironment(),NODE_NO_WARNINGS:'1'};
 }
-async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,env:NodeJS.ProcessEnv=process.env){
+export async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,env:NodeJS.ProcessEnv=process.env,input?:string){
  return new Promise<CommandResult>((resolve,reject)=>{
   const child=spawn(exe,args,{cwd,shell:false,windowsHide:true,env:{...env,GIT_TERMINAL_PROMPT:'0',npm_config_offline:'true'}});
-  // Codex exec accepts the prompt as an argument, but still keeps its stdin
-  // reader open unless the parent closes the pipe.  EOF is required for a
-  // bounded non-interactive dispatch; leaving it open turns a valid execution
-  // into an apparent timeout with no receipt.
-  child.stdin?.end();
+  // EOF is required for bounded non-interactive execution. For Codex's '-'
+  // prompt mode, stream the complete verified context without Windows argv limits.
+  let inputError:Error|undefined;
+  child.stdin?.on('error',e=>{inputError=e;});
+  child.stdin?.end(input,'utf8');
   const out:Buffer[]=[],err:Buffer[]=[];
   let timedOut=false;
   const timer=setTimeout(()=>{timedOut=true;child.kill();},timeoutMs);
   child.stdout?.on('data',(b:Buffer)=>out.push(b));child.stderr?.on('data',(b:Buffer)=>err.push(b));
   child.once('error',e=>{clearTimeout(timer);reject(e);});
-  child.once('close',(n,signal)=>{clearTimeout(timer);resolve({code:n??-1,stdout:Buffer.concat(out).toString('utf8'),
+  child.once('close',(n,signal)=>{clearTimeout(timer);if(input!==undefined&&inputError&&!timedOut){reject(Error('NATIVE_EXECUTOR_STDIN_FAILED:'+inputError.message));return;}resolve({code:n??-1,stdout:Buffer.concat(out).toString('utf8'),
     stderr:Buffer.concat(err).toString('utf8'),termination:timedOut?"TIMEOUT":signal?"SIGNAL":undefined});});
  });
 }
@@ -147,7 +148,7 @@ export function assertNativeExecutorMcpIsolation(raw:string):'DISABLED'|'ABSENT'
  return legacy?'DISABLED':'ABSENT';
 }
 export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,failure?:string,
-  mode?:ExecutionMode,authority?:AuthorityHandoff,checks?:readonly CheckRef[],sandbox?:SandboxFacts){
+  mode?:ExecutionMode,authority?:AuthorityHandoff,checks?:readonly CheckRef[],sandbox?:SandboxFacts,builderAuthority?:BuilderAuthorityContext){
  const effectiveMode=mode??(attempt>1?'INDEPENDENT_CHECK_REPAIR':'INITIAL_BUILD');
  const executionMode=effectiveMode==='EXECUTOR_RECOVERY'
   ?'Executor recovery mode: reconcile the interrupted executor boundary and continue only the current tranche from the preserved candidate. Do not replay accepted tranches. Do not repair an independent-check failure.'
@@ -157,7 +158,7 @@ export function buildCodexPrompt(p:BatchPlan,t:FrozenTranche,attempt:number,fail
  const governance=authority
   ?['Verified canonical governance handoff (read-only): PASS','Authority repository: '+authority.repository,
     'Authority commit: '+authority.commit,'Authority snapshot digest: '+authority.digest,
-    'Authority source path: '+authority.sourcePath,'Treat this authority as governance context, not as permission to expand scope.']
+    ...(builderAuthority?[formatBuilderAuthorityContext(builderAuthority)]:['Authority source path: '+authority.sourcePath]),'Treat this authority as governance context, not as permission to expand scope.']
   :['Verified canonical governance handoff: HOLD','Do not proceed without a verified canonical governance handoff.'];
  return ['GACM frozen batch '+p.batchId+' tranche '+t.id+' attempt '+attempt+'.',
   ...governance,
@@ -291,6 +292,11 @@ export class LiveAdapters implements BatchAdapters{
   return c?{p:this.plan,t,c,proof:this.proof}:undefined;
  }
  private authority:AuthorityHandoff|null=null;
+ private builderAuthority:BuilderAuthorityContext|undefined;
+ private requireBuilderAuthority(p:BatchPlan){
+  if(nativeExecutorContextArgs(p).length&&(!this.builderAuthority||this.builderAuthority.charterCommit!==p.governanceCommit))
+   throw Error('NATIVE_BUILDER_AUTHORITY_HANDOFF_MISSING');
+ }
  private standingStartedAt:string|undefined;
   private batchStartedAt:string|undefined;
  private lastPreflightReason:string|undefined;
@@ -333,6 +339,8 @@ export class LiveAdapters implements BatchAdapters{
  async preflight(p:BatchPlan,s:BatchState,beforeSignature=false){
    this.batchStartedAt=s.startedAt;
    this.lastPreflightReason=s.reason;
+   const priorBuilderAuthority=this.builderAuthority;
+   this.builderAuthority=undefined;
   const authority=await readCanonicalAuthority(this.authorityPath);
   if(this.authority&&this.authority.digest!==authority.digest)throw Error('CANONICAL_GOVERNANCE_SNAPSHOT_DRIFT');
   this.authority=authority;
@@ -401,6 +409,18 @@ export class LiveAdapters implements BatchAdapters{
   }
   await this.identity();
   await validateContextSources(p,s,this.worktree);
+  if(nativeExecutorContextArgs(p).length){
+   const bundle=await resolveBuilderAuthorityContext(authority.commit,async endpoint=>{
+    const remaining=this.remainingBatchMs();if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
+    const r=await cmd('gh',['api',endpoint],this.worktree,Math.min(30000,remaining));
+    if(r.code!==0||r.termination)throw Error('BUILDER_AUTHORITY_SOURCE_UNAVAILABLE:'+endpoint);
+    return JSON.parse(r.stdout);
+   });
+   if(priorBuilderAuthority&&bundle.manifestSha256!==priorBuilderAuthority.manifestSha256)throw Error('BUILDER_AUTHORITY_CONTEXT_CHANGED_DURING_BATCH');
+   formatBuilderAuthorityContext(bundle);
+   await writeFile(path.join(this.proof,'builder-authority-context-'+randomUUID()+'.json'),JSON.stringify({...builderAuthorityManifest(bundle),manifestSha256:bundle.manifestSha256,status:'PASS',planDigest:frozenDigest(p),observedAt:new Date().toISOString(),modelDispatched:false})+'\n',{flag:'wx'});
+   this.builderAuthority=bundle;
+  }
    await assertOperationalReadiness({workspaceRoot:this.worktree,proofRoot:this.proof,
     dependencyStage:process.env.GACM_OFFLINE_DEPENDENCY_STAGE});
    const auth=await cmd(process.execPath,[CODEX_CLI_JS,'login','status'],this.worktree,30000);
@@ -477,6 +497,7 @@ export class LiveAdapters implements BatchAdapters{
  // Run the baseline only at the native pre-dispatch boundary. Recovery of
  // an executed action reads the earlier proof and never repeats the baseline.
  async prepareDispatch(p:BatchPlan,t:FrozenTranche){
+  this.requireBuilderAuthority(p);
   const control=this.control(t);
   if(!control)return;
   this.beforeControls.delete(t.id);
@@ -513,6 +534,7 @@ export class LiveAdapters implements BatchAdapters{
  }
  async execute(p:BatchPlan,t:FrozenTranche,attempt:number,op:string,prior:Candidate|null,mode:ExecutionMode='INDEPENDENT_CHECK_REPAIR',
   executor?:ExecutorChoice):Promise<ExecutionReceipt>{
+  this.requireBuilderAuthority(p);
   if(p.readinessProtocol&&!p.standingAuthority){
    const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
    if(!root)throw Error('READINESS_TRUSTED_ROOT_REQUIRED');
@@ -540,7 +562,7 @@ export class LiveAdapters implements BatchAdapters{
   const failure=mode==='INDEPENDENT_CHECK_REPAIR'&&attempt>1?
    await readIndependentFailure(this.proof,p,t,attempt-1,prior):undefined;
   const basePrompt=buildCodexPrompt(p,t,attempt,failure,mode,this.authority,this.contracts.get(t.id)?.checks,
-   this.sandboxReadiness?.probe?{pipedChildProcess:this.sandboxReadiness.probe.pipedChildProcess,affectedChecks:this.sandboxReadiness.affectedChecks,constraints:this.sandboxReadiness.constraints}:undefined);
+   this.sandboxReadiness?.probe?{pipedChildProcess:this.sandboxReadiness.probe.pipedChildProcess,affectedChecks:this.sandboxReadiness.affectedChecks,constraints:this.sandboxReadiness.constraints}:undefined,this.builderAuthority);
   const historical=contextFailureSummary(this.lastPreflightReason);
   const prompt=appendPriorStateBeforeFormat(basePrompt,historical);
   await this.assertStandingCurrent(p);
@@ -549,7 +571,7 @@ export class LiveAdapters implements BatchAdapters{
    const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',ex.model,
     '-c','model_reasoning_effort="'+ex.reasoningEffort+'"','--sandbox',executorSandboxMode(p),...executorSandboxConfigArgs(p),
     '-c','approval_policy="never"',...nativeExecutorContextArgs(p),
-     '--output-last-message',finalFile,prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining));
+     '--output-last-message',finalFile,this.builderAuthority?'-':prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining),process.env,this.builderAuthority?prompt:undefined);
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
   // Charter F: verify the CLI-reported model/effort for every executor (replayed against
   // 175 historical logs: 169/170 Luna + 5/5 Terra pass; the one miss is a simulated fixture).
