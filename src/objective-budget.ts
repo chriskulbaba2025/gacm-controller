@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {readFile,readdir,lstat,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {normalizeProjectRemote,sameProjectRemote} from './project-authority-registry.js';
-import {canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
+import {assertBatchStateConsistency,canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
 export type ObjectiveBudget={schema:'GACM_OBJECTIVE_BUDGET_V1';familyId:string;maxTotalExecutions:number;priorBatchIds:string[]};
 const hash=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const safe=/^[A-Za-z0-9._-]{3,120}$/;
@@ -59,6 +59,7 @@ export async function readObjectiveBudget(p:BatchPlan,root:string,ownExecutions=
   const frozen=await readExact(path.join(proof,'BATCH-'+id,'frozen-plan.json')) as BatchPlan;
   const state=await readExact(path.join(proof,'BATCH-'+id,'state',id+'.json')) as BatchState;
   if(frozenDigest(frozen)!==record.approval.frozenDigest||frozen.approval.frozenDigest!==record.approval.frozenDigest||state.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||state.frozenDigest!==record.approval.frozenDigest||state.batchId!==id||!Number.isSafeInteger(state.executionCount)||state.executionCount<0||state.executionCount>record.maxExecutions||!['COMPLETE','FAIL','HOLD'].includes(state.phase)||state.inFlight)throw Error('OBJECTIVE_PARENT_STATE_NOT_RECONCILED:'+id);
+  assertBatchStateConsistency(record,state);
   if(record.objectiveBudget&&(record.objectiveBudget.familyId!==b.familyId||record.objectiveBudget.maxTotalExecutions!==b.maxTotalExecutions||record.objectiveBudget.priorBatchIds.some(parent=>!known.has(parent))))throw Error('OBJECTIVE_FAMILY_OR_BUDGET_DRIFT:'+id);
   priorExecutions+=state.executionCount;for(const [family,count] of Object.entries(state.familyAttempts??{})){if(!Number.isSafeInteger(count)||count<0)throw Error('OBJECTIVE_REPAIR_LEDGER_INVALID');families[family]=(families[family]??0)+count;}
  }

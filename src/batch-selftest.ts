@@ -246,3 +246,20 @@ test('pre-dispatch oracle refusal leaves the last attempt, execution budget and 
  assert.deepEqual(state.accepted.map(x=>x.trancheId),['T1']);assert.equal(state.inFlight,null);
  assert.equal(state.intents?.length,1);assert.deepEqual(await r.run.run(p),state);
 });
+
+test('persisted state consistency rejects false completion and conflicting ledgers without adapter dispatch',async()=>{
+ const p=plan(2),dir=await mkdtemp(path.join(os.tmpdir(),'gacm-state-consistency-')),store=new JsonBatchStateStore(dir),events:string[]=[];
+ const c=new BatchCoordinator(adapters({},events),store);
+ try{
+  const valid=await c.run(p);
+  assert.equal(valid.phase,'COMPLETE');const priorEvents=[...events];
+  await store.save({...valid,trancheIndex:0,accepted:[],attempts:{},executionCount:0});
+  await assert.rejects(c.run(p),/BATCH_STATE_TERMINAL_CHECKPOINT_MISMATCH/);
+  await store.save({...valid,executionCount:1});
+  await assert.rejects(c.run(p),/BATCH_STATE_ATTEMPT_LEDGER_MISMATCH/);
+  await store.save({...valid,accepted:[...valid.accepted].reverse()});
+  await assert.rejects(c.run(p),/BATCH_STATE_ACCEPTED_CHECKPOINT_MISMATCH/);
+  await store.save(valid);assert.equal((await c.run(p)).phase,'COMPLETE');
+  assert.deepEqual(events,priorEvents);
+ }finally{await import('node:fs/promises').then(x=>x.rm(dir,{recursive:true,force:true}));}
+});

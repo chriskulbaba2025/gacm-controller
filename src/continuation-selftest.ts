@@ -125,7 +125,7 @@ test('native CLI continuation verb: unstarted admits, completed refuses with exi
   const plan={schema:'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1',batchId,project:'sandbox',repository:'test',
    startSha:'a'.repeat(40),approvedBranch:'test',model:'gpt-5.6-luna',reasoningEffort:'medium',
    maxExecutions:2,maxDurationSeconds:60,maxProviderSpendUsd:0,permitsProductionMutation:false,
-   permitsPushMergeDeployPublish:false,permitsSubagents:false,tranches:[],
+   permitsPushMergeDeployPublish:false,permitsSubagents:false,tranches:[{id:'ONE',objective:'fixture',allowedPaths:['README.md'],forbiddenPaths:['.env'],maxAttempts:1,verificationContractDigest:'b'.repeat(64),executionRecipeDigest:'c'.repeat(64)}],
    approval:{approverId:'test-only',authorityRecord:'test-only',frozenDigest:''}} as unknown as BatchPlan;
   plan.approval.frozenDigest=frozenDigest(plan);
   const planFile=path.join(root,'plan.json');await writeFile(planFile,JSON.stringify(plan));
@@ -135,7 +135,7 @@ test('native CLI continuation verb: unstarted admits, completed refuses with exi
   const loc=batchProofLocation('sandbox',batchId);
   await mkdir(loc.proofDirectory,{recursive:true});
   await writeFile(path.join(loc.proofDirectory,'frozen-plan.json'),JSON.stringify(plan));
-  await new JsonBatchStateStore(loc.stateDirectory).save(state({batchId,frozenDigest:frozenDigest(plan),phase:'COMPLETE'}));
+  await new JsonBatchStateStore(loc.stateDirectory).save(state({batchId,frozenDigest:frozenDigest(plan),phase:'COMPLETE',trancheIndex:1,attempts:{ONE:1},executionCount:1,accepted:[{trancheId:'ONE',runId:'fixture-run',workspaceId:'fixture-workspace',changeDigest:'d'.repeat(64),evidenceRefs:['fixture-evidence']}]}));
   const done=cli(['continuation',planFile],env);
   assert.equal(done.code,3,done.err);assert.equal(done.json?.disposition,'COMPLETE');assert.equal(done.json?.launcherAllowed,false);
   const forced=cli(['continuation',planFile,'--confirm-recovery','UNKNOWN'],env);

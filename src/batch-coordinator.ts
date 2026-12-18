@@ -120,6 +120,41 @@ export function canonical(value:unknown):string {
     .sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>JSON.stringify(k)+':'+canonical(v)).join(',')+'}';
   return JSON.stringify(value);
 }
+/** Reject structurally contradictory persisted execution evidence before status, resume or budget reuse. */
+export function assertBatchStateConsistency(plan:BatchPlan,state:BatchState):void{
+ if(state.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||state.batchId!==plan.batchId||state.frozenDigest!==frozenDigest(plan))
+  throw Error('BATCH_STATE_IDENTITY_DRIFT');
+ if(!Array.isArray(plan.tranches)||!plan.tranches.length||!['PENDING','EXECUTING','VERIFYING','REPAIRING','COMPLETE','FAIL','HOLD'].includes(state.phase))
+  throw Error('BATCH_STATE_INVALID_PHASE_OR_PLAN');
+ const tranches=new Map(plan.tranches.map((t,i)=>[t.id,{...t,index:i}]));
+ if(!Number.isSafeInteger(state.executionCount)||state.executionCount<0||state.executionCount>plan.maxExecutions||
+    !state.attempts||typeof state.attempts!=='object'||Array.isArray(state.attempts))
+  throw Error('BATCH_STATE_ATTEMPT_LEDGER_MISMATCH');
+ let total=0;
+ for(const [id,count] of Object.entries(state.attempts)){
+  const t=tranches.get(id);
+  if(!t||!Number.isSafeInteger(count)||count<0||count>t.maxAttempts||t.index>state.trancheIndex&&count>0)
+   throw Error('BATCH_STATE_ATTEMPT_LEDGER_MISMATCH');
+  total+=count;
+ }
+ if(total!==state.executionCount)throw Error('BATCH_STATE_ATTEMPT_LEDGER_MISMATCH');
+ if(!Number.isSafeInteger(state.trancheIndex)||state.trancheIndex<0||state.trancheIndex>plan.tranches.length||
+    !Array.isArray(state.accepted)||state.accepted.length!==state.trancheIndex||state.accepted.length>state.executionCount)
+  throw Error('BATCH_STATE_ACCEPTED_CHECKPOINT_MISMATCH');
+ const nonempty=(s:unknown):s is string=>typeof s==='string'&&s.trim().length>0;
+ for(const [i,accepted] of state.accepted.entries()){
+  if(!accepted||accepted.trancheId!==plan.tranches[i].id||!(state.attempts[accepted.trancheId]>0)||
+     !nonempty(accepted.runId)||!nonempty(accepted.workspaceId)||!nonempty(accepted.changeDigest)||
+     !Array.isArray(accepted.evidenceRefs)||!accepted.evidenceRefs.length||!accepted.evidenceRefs.every(nonempty))
+   throw Error('BATCH_STATE_ACCEPTED_CHECKPOINT_MISMATCH');
+ }
+ if(state.inFlight!==null&&(!state.inFlight||state.inFlight.trancheId!==plan.tranches[state.trancheIndex]?.id||
+    !nonempty(state.inFlight.operationId)||!(state.attempts[state.inFlight.trancheId]>0)))
+  throw Error('BATCH_STATE_INFLIGHT_MISMATCH');
+ if((state.phase==='COMPLETE')!==(state.trancheIndex===plan.tranches.length&&state.inFlight===null))
+  throw Error('BATCH_STATE_TERMINAL_CHECKPOINT_MISMATCH');
+}
+
 export function frozenDigest(plan:BatchPlan):string {
   const {approval:_approval,...frozen}=plan;
   return createHash('sha256').update(canonical(frozen)).digest('hex');
@@ -275,6 +310,7 @@ export class BatchCoordinator {
     s.intents??=[];s.outcomes??=[];
     if(s.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||s.batchId!==plan.batchId||s.frozenDigest!==digest)
       throw Error('BATCH_IDENTITY_OR_CONTRACT_DRIFT');
+    assertBatchStateConsistency(plan,s);
     const stop=async(reason:string,phase:'HOLD'|'FAIL'='HOLD')=>{
       s.phase=phase;s.reason=reason;await this.store.save(s);
       this.progress({batchId:s.batchId,trancheId:plan.tranches[s.trancheIndex]?.id??"terminal",accepted:s.accepted.length,total:plan.tranches.length,phase,reason});return s;

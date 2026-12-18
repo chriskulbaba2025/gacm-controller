@@ -23,18 +23,21 @@ test('proof resolver and status identity fail closed across shared root',async()
   const plan={schema:'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1',batchId,project:'sandbox',repository:'test',
    startSha:'a'.repeat(40),approvedBranch:'test',model:'gpt-5.6-luna',reasoningEffort:'medium',
    maxExecutions:2,maxDurationSeconds:60,maxProviderSpendUsd:0,permitsProductionMutation:false,
-   permitsPushMergeDeployPublish:false,permitsSubagents:false,tranches:[],
+   permitsPushMergeDeployPublish:false,permitsSubagents:false,tranches:[{id:'ONE',objective:'fixture',allowedPaths:['README.md'],forbiddenPaths:['.env'],maxAttempts:1,verificationContractDigest:'b'.repeat(64),executionRecipeDigest:'c'.repeat(64)}],
    approval:{approverId:'test-only',authorityRecord:'test-only',frozenDigest:''}} as BatchPlan;
   plan.approval.frozenDigest=frozenDigest(plan);
   const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId,frozenDigest:frozenDigest(plan),
-   phase:'COMPLETE',trancheIndex:0,attempts:{},familyAttempts:{},executionCount:0,startedAt:new Date().toISOString(),
-   reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null};
+   phase:'COMPLETE',trancheIndex:1,attempts:{ONE:1},familyAttempts:{},executionCount:1,startedAt:new Date().toISOString(),
+   reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[{trancheId:'ONE',runId:'fixture-run',workspaceId:'fixture-workspace',changeDigest:'d'.repeat(64),evidenceRefs:['fixture-evidence']}],lastCandidate:null};
   await mkdir(loc.proofDirectory,{recursive:true});
   const store=new JsonBatchStateStore(loc.stateDirectory);
   await store.save(state);
   await assert.rejects(loadBoundBatchState('sandbox',batchId),/SCOPE_OR_IDENTITY_DENIED/);
   await writeFile(path.join(loc.proofDirectory,'frozen-plan.json'),JSON.stringify(plan));
   assert.deepEqual(await loadBoundBatchState('sandbox',batchId),state);
+  await store.save({...state,trancheIndex:0,accepted:[],attempts:{},executionCount:0});
+  await assert.rejects(loadBoundBatchState('sandbox',batchId),/BATCH_STATE_TERMINAL_CHECKPOINT_MISMATCH/);
+  await store.save(state);
   await assert.rejects(loadBoundBatchState('prysm',batchId),/SCOPE_OR_IDENTITY_DENIED/);
   await store.save({...state,frozenDigest:'0'.repeat(64)});
   await assert.rejects(loadBoundBatchState('sandbox',batchId),/SCOPE_OR_IDENTITY_DENIED/);

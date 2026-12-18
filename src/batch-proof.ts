@@ -3,7 +3,7 @@ import path from 'node:path';
 import {trustedProofRoot} from './trusted-storage.js';
 import {readFile} from 'node:fs/promises';
 import {PROJECTS,batchProjectConfig} from './config.js';
-import {canonical,frozenDigest,JsonBatchStateStore,type BatchPlan,type BatchState} from './batch-coordinator.js';
+import {assertBatchStateConsistency,canonical,frozenDigest,JsonBatchStateStore,type BatchPlan,type BatchState} from './batch-coordinator.js';
 
 export type ReliabilityTerminalAcceptanceInput = {
  objectiveId:string; requiredCriteria:string[]; candidateDigest:string;
@@ -77,6 +77,7 @@ export async function loadBoundBatchState(project:string,batchId:string):Promise
      plan.approval?.frozenDigest!==state.frozenDigest||frozenDigest(plan)!==state.frozenDigest)
    throw Error('BATCH_STATUS_SCOPE_OR_IDENTITY_DENIED');
   batchProjectConfig(project,plan);
+  assertBatchStateConsistency(plan,state);
   return state;
- }catch{throw Error('BATCH_STATUS_SCOPE_OR_IDENTITY_DENIED');}
+ }catch(e){if(e instanceof Error&&e.message.startsWith('BATCH_STATE_'))throw e;throw Error('BATCH_STATUS_SCOPE_OR_IDENTITY_DENIED');}
 }

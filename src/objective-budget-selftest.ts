@@ -34,7 +34,7 @@ test('native objective continuation accounting cannot reset consumed attempts or
   await mkdir(stateDir,{recursive:true});
   await writeFile(path.join(plans,parent.batchId+'.json'),JSON.stringify(parent));
   await writeFile(path.join(base,'frozen-plan.json'),JSON.stringify(parent));
-  const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:parent.batchId,frozenDigest:parent.approval.frozenDigest,phase:'COMPLETE',trancheIndex:2,attempts:{ONE:1,TWO:1},familyAttempts:{},executionCount:2,startedAt:new Date().toISOString(),reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null};
+  const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:parent.batchId,frozenDigest:parent.approval.frozenDigest,phase:'COMPLETE',trancheIndex:2,attempts:{ONE:1,TWO:1},familyAttempts:{},executionCount:2,startedAt:new Date().toISOString(),reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:parent.tranches.map(t=>({trancheId:t.id,runId:'fixture-'+t.id,workspaceId:'fixture-workspace',changeDigest:'d'.repeat(64),evidenceRefs:['fixture-evidence']})),lastCandidate:null};
   const store=async(s:BatchState)=>{await writeFile(file,JSON.stringify(s));return h(await readFile(file));};
   const digest=await store(state);
   await t.test('continuation must declare exact parent even if objective wording differs',async()=>{
@@ -55,6 +55,8 @@ test('native objective continuation accounting cannot reset consumed attempts or
    await assert.rejects(readObjectiveBudget(p,root),/OBJECTIVE_CONTINUATION_PARENT_DIGEST_DRIFT/);
    p.continuation.parentStateSha256=await store({...state,inFlight:{trancheId:'TWO',operationId:'unsettled'}});freeze(p);
    await assert.rejects(readObjectiveBudget(p,root),/OBJECTIVE_PARENT_STATE_NOT_RECONCILED/);
+   p.continuation.parentStateSha256=await store({...state,executionCount:1});freeze(p);
+   await assert.rejects(readObjectiveBudget(p,root),/BATCH_STATE_ATTEMPT_LEDGER_MISMATCH/);
    p.continuation.parentStateSha256=await store({...state,executionCount:3});freeze(p);
    await assert.rejects(readObjectiveBudget(p,root),/OBJECTIVE_PARENT_STATE_NOT_RECONCILED/);
    p.continuation.parentStateSha256=await store({...state,familyAttempts:{'PRODUCT_DEFECT:fixture':3}});freeze(p);
