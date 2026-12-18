@@ -81,8 +81,10 @@ export async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,e
  });
 }
 async function resolveNpmCliOnWindows():Promise<string>{
- const candidates=[process.env.npm_execpath||'',
-   path.join(path.dirname(process.execPath),'node_modules','npm','bin','npm-cli.js')];
+ // Prefer the Node installation's npm, not a user-private inherited npm shim.
+ // All native checks and sandbox execution must resolve the same executable.
+ const candidates=[path.join(path.dirname(process.execPath),'node_modules','npm','bin','npm-cli.js'),
+   process.env.npm_execpath||''];
  for(const candidate of candidates){
   if(!candidate)continue;
   try{if((await stat(candidate)).isFile())return candidate;}catch(e){
@@ -1063,8 +1065,8 @@ export async function assertLaunchVerifierIntegrity(p:BatchPlan,contractRoot:str
 }
 async function launchContext(p:BatchPlan,root:string){
  assertPlan(p);
- if(p.projectAttachmentDigest&&!p.standingAuthority){if(p.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1')throw Error('CANONICAL_PREPARATION_REQUIRED');if(p.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1')throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');assertObjectiveBudget(p);await readObjectiveBudget(p,root);}
  if(p.projectAttachmentDigest){const a=await readCanonicalAuthority(attachedBatchStorage().authority);if(a.commit!==p.governanceCommit||a.digest!==p.governanceDigest)throw Error('ATTACHED_GOVERNANCE_SCOPE_DRIFT');}
+ if(p.projectAttachmentDigest&&!p.standingAuthority){if(p.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1')throw Error('CANONICAL_PREPARATION_REQUIRED');if(p.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1')throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');assertObjectiveBudget(p);await readObjectiveBudget(p,root);}
  if(!p.originalObjective?.trim()||!p.requiredCriteria?.length||!p.existingWorkspace)throw Error('LAUNCH_FROZEN_OBJECTIVE_CRITERIA_AND_WORKSPACE_REQUIRED');
  if(!path.isAbsolute(root)||canonicalWorkspacePath(batchProofLocation(p.project,p.batchId).root)!==canonicalWorkspacePath(path.join(root,'proof')))throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
  const controllerSha=await git(controllerRoot(),'rev-parse','HEAD');
@@ -1084,7 +1086,8 @@ async function launchContext(p:BatchPlan,root:string){
 async function launchEnvironment(p:BatchPlan){
  const w=p.existingWorkspace!.workspacePath;
  const hashIfPresent=async(f:string)=>{try{return sha(await readFile(f));}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}};
- return {platform:process.platform,node:process.version,arch:process.arch,codexCliSha256:sha(await readFile(CODEX_CLI_JS)),packageSha256:await hashIfPresent(path.join(w,'package.json')),lockfileSha256:await hashIfPresent(path.join(w,'package-lock.json')),installedLockSha256:await hashIfPresent(path.join(w,'node_modules','.package-lock.json'))};
+ const npmCli=process.platform==='win32'?await resolveNpmCliOnWindows():undefined;
+ return {platform:process.platform,node:process.version,arch:process.arch,npmCliPath:npmCli??null,npmCliSha256:npmCli?sha(await readFile(npmCli)):null,codexCliSha256:sha(await readFile(CODEX_CLI_JS)),packageSha256:await hashIfPresent(path.join(w,'package.json')),lockfileSha256:await hashIfPresent(path.join(w,'package-lock.json')),installedLockSha256:await hashIfPresent(path.join(w,'node_modules','.package-lock.json'))};
 }
 type LaunchContext=Awaited<ReturnType<typeof launchContext>>;
 async function readLaunchChecklistReceipt(p:BatchPlan,root:string,context:LaunchContext){

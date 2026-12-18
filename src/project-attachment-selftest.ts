@@ -142,6 +142,13 @@ test("owner-enrolled projects use signed, current, isolated batch authority with
    // The new boundary rejects governance drift before creating any batch proof.
    await assert.rejects(runApprovedBatch(signed),/ATTACHED_GOVERNANCE_SCOPE_DRIFT/);
    assert.equal(await loadBoundBatchState(first.id,signed.batchId),null);
+   // A valid current governance snapshot must still not bypass preparation.
+   const current=freeze({...structuredClone(signed),governanceDigest:createHash("sha256").update(await readFile(path.join(authority,"authority","CANONICAL-AUTHORITY.md"))).digest("hex")});
+   const currentRecord={...record,frozenDigest:current.approval.frozenDigest};
+   await writeFile(approvalPath,JSON.stringify({...currentRecord,signature:sign(null,Buffer.from(canonical(currentRecord)),owner.privateKey).toString("base64")}));
+   assert.equal((await verifyBatchApproval(current,current.approval.frozenDigest)).status,"PASS");
+   await assert.rejects(runApprovedBatch(current),/CANONICAL_PREPARATION_REQUIRED/);
+   assert.equal(await loadBoundBatchState(first.id,current.batchId),null);
   });
   await t.test("tampered, revoked, overlapping and unsafe attachments fail closed",async()=>{
    const file=path.join(projects,first.id+".json"),raw=await readFile(file,"utf8");
