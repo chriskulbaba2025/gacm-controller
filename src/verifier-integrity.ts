@@ -234,10 +234,28 @@ export function verifierIntegrityReason(checkId:string,modified:readonly string[
  * (could not spawn, no exit status) is not retried, and the same failure recurring on the unchanged
  * candidate stops for diagnosis instead of consuming further retries.
  */
-export function verifierRetryJustified(reason:string|undefined,previousReason?:string):{retry:boolean;stop?:string}{
+export function verifierInfrastructureIdentity(reason:string|undefined):{cause:string;checkId?:string}|undefined{
  const r=reason??'';
- if(previousReason!==undefined&&r===previousReason)return {retry:false,stop:'VERIFIER_REPEATED_UNCHANGED_FAILURE:'+r};
- if(/^VERIFIER_INFRASTRUCTURE_UNAVAILABLE:(?:SPAWN_ERROR|NO_EXIT_STATUS)$/.test(r))return {retry:false,stop:r};
+ const old=/^VERIFIER_INFRASTRUCTURE_UNAVAILABLE:(TIMEOUT|SIGNAL|SPAWN_ERROR|NO_EXIT_STATUS|RUNTIME_DIAGNOSTIC)$/.exec(r);
+ if(old)return {cause:old[1]};
+ const current=/^VERIFIER_INFRASTRUCTURE_UNAVAILABLE:([^:\r\n]{1,120}):(TIMEOUT|SIGNAL|SPAWN_ERROR|NO_EXIT_STATUS|RUNTIME_DIAGNOSTIC):Independent verifier receipt: /.exec(r);
+ return current?{checkId:current[1],cause:current[2]}:undefined;
+}
+/** Keep stable machine identity separate from changing receipt paths and diagnostic text.
+ * Older persisted reasons remain valid; malformed infrastructure reasons fail closed. */
+export function terminalVerifierHoldReason(reason:string|undefined):boolean{
+ const r=reason??'';
+ if(r.startsWith('VERIFIER_REPEATED_UNCHANGED_FAILURE:')||r.startsWith('VERIFIER_INTEGRITY:'))return true;
+ if(!r.startsWith('VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'))return false;
+ const identity=verifierInfrastructureIdentity(r);
+ return !identity||identity.cause==='SPAWN_ERROR'||identity.cause==='NO_EXIT_STATUS';
+}
+export function verifierRetryJustified(reason:string|undefined,previousReason?:string):{retry:boolean;stop?:string}{
+ const r=reason??'',current=verifierInfrastructureIdentity(r),prior=verifierInfrastructureIdentity(previousReason);
+ const repeated=previousReason!==undefined&&(r===previousReason||(current&&prior&&current.cause===prior.cause&&
+  (!current.checkId||!prior.checkId||current.checkId===prior.checkId)));
+ if(repeated)return {retry:false,stop:'VERIFIER_REPEATED_UNCHANGED_FAILURE:'+r};
+ if(terminalVerifierHoldReason(r))return {retry:false,stop:r};
  return {retry:true};
 }
 

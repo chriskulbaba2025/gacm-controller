@@ -242,7 +242,15 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  await writeFile(path.join(approvalDir,slow.approval.authorityRecord+'.json'),JSON.stringify({...slowRecord,signature:sign(null,Buffer.from(canonical(slowRecord)),privateKey).toString('base64')}));
  const slowState=await runApprovedBatch(slow as any,undefined,{freshOnly:true});
  assert.equal(slowState.phase,'HOLD',slowState.reason??'NO_REASON');
- assert.equal(slowState.reason,'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT');
+ const timeoutPrefix='VERIFIER_INFRASTRUCTURE_UNAVAILABLE:timeout-T1:TIMEOUT:Independent verifier receipt: ';
+ assert.ok(slowState.reason?.startsWith(timeoutPrefix),slowState.reason);
+ const timeoutRef=slowState.reason!.slice(timeoutPrefix.length).split('\n')[0];
+ assert.equal(path.dirname(path.resolve(timeoutRef)),path.resolve(proof,'BATCH-'+slow.batchId));
+ const timeoutEvidence=JSON.parse(await readFile(timeoutRef,'utf8'));
+ assert.equal(timeoutEvidence.schema,'GACM_RELIABILITY_EVIDENCE_V1');
+ assert.deepEqual(timeoutEvidence.check,slowContract.checks[0]);
+ assert.equal(timeoutEvidence.termination,'TIMEOUT');assert.equal(timeoutEvidence.code,-1);
+ assert.equal(timeoutEvidence.contract,slowDigest);assert.equal(timeoutEvidence.candidate,timeoutEvidence.after);
  assert.equal(slowState.executionCount,1);assert.deepEqual(slowState.familyAttempts,{});
  assert.equal(slowState.accepted.length,0);
  }finally{

@@ -10,7 +10,7 @@ import path from 'node:path';
 import {assertExecutorPolicy,usesNonDefaultExecutor,usesModel,executorForAttempt,isPolicyExecutor,verificationFailIsModelFixable,
   type ExecutorPolicy,type ExecutorChoice} from './executor-policy.js';
 import {executorRecoveryDecision,parseExecutorBlockedReason} from './executor-failure.js';
-import {verifierRetryJustified} from './verifier-integrity.js';
+import {verifierRetryJustified,terminalVerifierHoldReason} from './verifier-integrity.js';
 
 export type BatchOutcome = 'PASS' | 'FAIL' | 'HOLD';
 export type Phase = 'PENDING' | 'EXECUTING' | 'VERIFYING' | 'REPAIRING' | 'COMPLETE' | 'FAIL' | 'HOLD';
@@ -271,7 +271,7 @@ export class BatchCoordinator {
   if(s.phase==='COMPLETE'||s.phase==='FAIL')return s;
   // Older persisted H stops may still carry an executed in-flight receipt.
   // Do not re-enter verification automatically after a terminal verifier stop.
-  if(s.phase==='HOLD'&&/^(?:VERIFIER_REPEATED_UNCHANGED_FAILURE:|VERIFIER_INFRASTRUCTURE_UNAVAILABLE:(?:SPAWN_ERROR|NO_EXIT_STATUS)$|VERIFIER_INTEGRITY:)/.test(s.reason??''))return s;
+  if(s.phase==='HOLD'&&terminalVerifierHoldReason(s.reason))return s;
   // Normal and restarted verification share the same acceptance boundary.
   const acceptVerified=async(tranche:FrozenTranche,receipt:ExecutionReceipt,result:VerificationReceipt):Promise<string|undefined>=>{
     if(tranche.id!==plan.tranches[s.trancheIndex]?.id||canonical(s.accepted.map(x=>x.trancheId))!==canonical(plan.tranches.slice(0,s.trancheIndex).map(x=>x.id)))return 'ACCEPTED_TRANCHE_SEQUENCE_DRIFT';

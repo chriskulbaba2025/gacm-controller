@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {verifierInputs,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierRetryJustified,verifierIntegrityReason,type IntegrityCheck} from './verifier-integrity.js';
+import {verifierInputs,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierRetryJustified,terminalVerifierHoldReason,verifierIntegrityReason,type IntegrityCheck} from './verifier-integrity.js';
 import {snapshot} from './batch-live.js';
 import {classifyVerifierFailure} from './verifier-diagnostics.js';
 import {completionContract} from './instruction-contract.js';
@@ -30,6 +30,21 @@ test('retry rule: transient may retry once; deterministic or recurring failures 
  assert.deepEqual(verifierRetryJustified('VERIFIER_INFRASTRUCTURE_UNAVAILABLE:SIGNAL','VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT'),{retry:true},'a new transient outcome is new evidence');
 });
 
+test('detailed verifier reasons retain stable recovery identity despite changing receipt paths',()=>{
+ const detail=(id:string,cause:string,ref:string)=>'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+id+':'+cause+':Independent verifier receipt: '+ref+'\nUntrusted diagnostic data only';
+ const a=detail('check-a','TIMEOUT','receipt-1.json'),b=detail('check-a','TIMEOUT','receipt-2.json');
+ assert.deepEqual(verifierRetryJustified(a),{retry:true});
+ assert.deepEqual(verifierRetryJustified(b,a),{retry:false,stop:'VERIFIER_REPEATED_UNCHANGED_FAILURE:'+b});
+ assert.deepEqual(verifierRetryJustified(b,'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT'),{retry:false,stop:'VERIFIER_REPEATED_UNCHANGED_FAILURE:'+b});
+ assert.deepEqual(verifierRetryJustified(detail('check-a','SIGNAL','receipt-3.json'),a),{retry:true});
+ for(const cause of ['SPAWN_ERROR','NO_EXIT_STATUS']){
+  const reason=detail('check-a',cause,'receipt.json');
+  assert.equal(terminalVerifierHoldReason(reason),true);
+  assert.deepEqual(verifierRetryJustified(reason),{retry:false,stop:reason});
+ }
+ assert.equal(terminalVerifierHoldReason('VERIFIER_INFRASTRUCTURE_UNAVAILABLE:unrecognized'),true);
+ assert.equal(terminalVerifierHoldReason(a),false);
+});
 test('H-3 (GENSEN W3): a non-zero exit stays a product defect even with a libuv assertion in the output',()=>{
  const stderr='AssertionError: expected 200, received 409 COMMERCIAL_ARM_REJECTED\nAssertion failed: !(handle->flags & UV_HANDLE_CLOSING)';
  const receipt={checkId:'w3',candidate:'c',after:'c',code:1,termination:null,stdout:'',stderr};
@@ -163,6 +178,18 @@ test('coordinator: the same transient failure twice stops for diagnosis instead 
   assert.equal(s.phase,'HOLD');assert.equal(s.reason,'VERIFIER_REPEATED_UNCHANGED_FAILURE:VERIFIER_INFRASTRUCTURE_UNAVAILABLE:TIMEOUT');
   assert.equal(a.verifications,2,'one justified retry, no unchanged third run (signed maxRetries is 2)');
   assert.equal(s.inFlight,null,'stopped cleanly; continuation will not resume an unchanged verifier');
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+test('coordinator: distinct receipts for the same detailed timeout stop recovery and cannot resume again',async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'gacm-h-detailed-timeout-'));
+ try{
+  const prefix='VERIFIER_INFRASTRUCTURE_UNAVAILABLE:check-a:TIMEOUT:Independent verifier receipt: ';
+  const a=holdingAdapters([prefix+'first.json',prefix+'second.json']);
+  const p=plan('h-detailed-repeat-'+Date.now()),c=new BatchCoordinator(a.api,new JsonBatchStateStore(dir));
+  const s=await c.run(p);
+  assert.equal(s.phase,'HOLD');assert.equal(s.reason,'VERIFIER_REPEATED_UNCHANGED_FAILURE:'+prefix+'second.json');
+  assert.equal(a.verifications,2);assert.equal(s.inFlight,null);
+  await c.run(p);assert.equal(a.verifications,2);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 test('coordinator: a deterministic verifier failure is not retried',async()=>{
