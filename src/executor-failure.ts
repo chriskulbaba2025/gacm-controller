@@ -81,7 +81,7 @@ const MCP_NOISE=/rmcp::transport::worker: worker quit with fatal: .*AuthRequired
 const STATEMENT_RULES:Array<{cls:ExecutorFailureClass;detail:string;rx:RegExp;generic?:true}>=[
  {cls:'ENVIRONMENT_OR_DEPENDENCY',detail:'EXECUTOR_SANDBOX_SPAWN_DENIED',rx:/\bspawn\b[^.\n]{0,40}\bEPERM\b|\bEPERM\b[^.\n]{0,40}\bspawn\b|child[- ]process(?:es)? (?:are |is )?(?:not permitted|blocked|denied)/i},
  {cls:'MCP_AUTHORIZATION_FAILURE',detail:'MCP_CALL_REFUSED',rx:/MCP tool call requires approval|MCP (?:token|authori[sz]ation) (?:is )?(?:invalid|expired|missing|denied)/i},
- {cls:'SECURITY_OR_AUTHORITY',detail:'AUTHORITY_BOUNDARY_STATED',rx:/security or authority boundary/i},
+ {cls:'SECURITY_OR_AUTHORITY',detail:'AUTHORITY_BOUNDARY_STATED',generic:true,rx:/security or authority boundary/i},
  {cls:'SECURITY_OR_AUTHORITY',detail:'CONTEXT_IDENTITY_MISMATCH',rx:/identity (?:is )?(?:unresolved|mismatch)|different (?:dirty )?checkout|resolves .* not the frozen|not the frozen (?:isolated )?workspace|candidate identity|does not match the (?:frozen|signed|registered)/i},
  {cls:'INVALID_EXECUTION_INSTRUCTIONS',detail:'SIGNED_SCOPE_EXCLUDES_REQUIRED_CHANGE',rx:/outside (?:the |that )?(?:signed |strict )?(?:allowed|authori[sz]ed|signed)[ -]?(?:paths?|scope|allowlist)|forbidden (?:native-test |path|`)|requires? (?:forbidden|separately authori[sz]ed)|owner must authori[sz]e|cannot be removed under current policy|would violate the signed allowlist/i},
  {cls:'INVALID_EXECUTION_INSTRUCTIONS',detail:'EXECUTOR_HELD_FOR_INDEPENDENT_VERIFICATION',rx:/independent verifier (?:was |has )?not (?:been )?run|independent verification (?:is )?(?:pending|not (?:yet )?run)/i},
@@ -135,6 +135,9 @@ export function classifyExecutorOutcome(e:ExecutorOutcomeEvidence):ExecutorFailu
  // 2. CLI-level fatal records. Only decisive when the executor produced no valid terminal verdict,
  //    so a provider error quoted inside tool output cannot relabel a completed executor statement.
  const executorStated=verdict==='HOLD'||verdict==='BLOCKED'||verdict==='FAIL';
+ // A genuine shell/tool diagnostic outranks the required generic BLOCKER prefix.
+ const missingTool=all.filter(l=>/The term ['"][^'"]+['"] is not recognized|['"]?[^\s]+['"]? is not recognized as an internal or external command|(?:^|:\s)command not found|CommandNotFoundException/i.test(l));
+ if(missingTool.length&&(executorStated||e.exitCode!==0))return make('ENVIRONMENT_OR_DEPENDENCY','EXECUTOR_REQUIRED_TOOL_UNAVAILABLE','RUNTIME_SIGNAL',missingTool.slice(-2));
  if(!executorStated){
   const fatal=all.filter(fatalLine);
   for(const rule of RUNTIME_RULES){

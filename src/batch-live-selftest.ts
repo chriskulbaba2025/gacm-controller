@@ -150,6 +150,18 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
   await live.closeDependencyCache();
  }
  assert.equal((await readdir(heldProof)).filter(x=>x.startsWith('verifier-authority-hold-')).length,4);
+ const {createOwnerApprovalExpiry,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS}=await import('./batch-live.js');
+ const fixedNow=Date.now(),windowSeconds=plan.maxDurationSeconds;
+ const buffered=createOwnerApprovalExpiry(windowSeconds,fixedNow,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS);
+ assert.ok(Date.parse(buffered)>fixedNow+(windowSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000,
+  'computed approval must outlive full execution duration plus 30-minute signing/startup buffer');
+ assert.throws(()=>createOwnerApprovalExpiry(windowSeconds,fixedNow,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS-1),
+  /OWNER_APPROVAL_EXPIRY_BUFFER_TOO_SHORT/);
+ assert.throws(()=>createOwnerApprovalExpiry(windowSeconds,fixedNow,undefined,
+  new Date(fixedNow+(windowSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000).toISOString()),
+  /OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW_AND_STARTUP_BUFFER/);
+ assert.doesNotThrow(()=>createOwnerApprovalExpiry(windowSeconds,fixedNow,undefined,
+  new Date(fixedNow+(windowSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000+1000).toISOString()));
  const shortLived={...record,expiresAt:new Date(Date.now()+60_000).toISOString()};
  const shortSignature=sign(null,Buffer.from(canonical(shortLived)),privateKey).toString('base64');
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...shortLived,signature:shortSignature}));

@@ -1,4 +1,5 @@
-import { createHash, generateKeyPairSync, sign, verify, createPublicKey } from "node:crypto";
+import { generateKeyPairSync, sign, verify, createPublicKey } from "node:crypto";
+import { canonical, frozenDigest, assertPlan } from "../src/batch-coordinator.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -6,11 +7,6 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 
-function canonical(value) {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
-  return JSON.stringify(value);
-}
 function arg(name) {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : null;
@@ -32,18 +28,20 @@ const planPath = arg("--plan");
 const approvalPath = arg("--approval");
 const privatePath = arg("--private-key");
 const publicPath = arg("--public-key");
-const expiresAt = arg("--expires-at");
+const expiresAtArgument = arg("--expires-at");
+const expiryBufferArgument = arg("--expiry-buffer-seconds");
+const MIN_SIGNING_STARTUP_BUFFER_SECONDS = 1800;
 if (!planPath || !approvalPath || !privatePath || !publicPath) throw new Error("OWNER_SIGN_USAGE");
+if (expiresAtArgument && expiryBufferArgument) throw new Error("OWNER_SIGN_EXPIRY_ARGUMENTS_CONFLICT");
+if (expiryBufferArgument !== null && (!/^\d+$/.test(expiryBufferArgument) || Number(expiryBufferArgument) < MIN_SIGNING_STARTUP_BUFFER_SECONDS))
+  throw new Error("OWNER_APPROVAL_EXPIRY_BUFFER_TOO_SHORT");
 const plan = JSON.parse(readFileSync(planPath, "utf8"));
-const { approval, ...frozen } = plan;
-const digest = createHash("sha256").update(canonical(frozen)).digest("hex");
+const {approval}=plan;
+const digest=frozenDigest(plan);
 if (approval.frozenDigest !== digest) throw new Error(`PLAN_DIGEST_MISMATCH:${digest}`);
 // This is intentionally before any private/public key read, generation, or approval write.
 await validateReadiness(plan);
-if(plan.model==='gpt-5.6-terra'){
- const {assertPlan}=await import('../src/batch-coordinator.ts');
- assertPlan(plan);
-}
+assertPlan(plan);
 const trustedRootValue = process.env.GACM_TRUSTED_AUTHORITY_ROOT;
 const trustedRoot = trustedRootValue ? path.resolve(trustedRootValue) : "";
 const same = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -53,7 +51,7 @@ if (!trustedRoot || !same(path.dirname(planPath), path.join(trustedRoot, "plans"
     !same(publicPath, path.join(trustedRoot, "keys", "owner-public.pem")) ||
     !same(privatePath, path.join(trustedRoot, "keys", "owner-private.pem")))
   throw new Error("READINESS_IO_PATH_ROLE_INVALID");
-const {beginOwnerLaunchChecklist}=await import("../src/batch-live.ts");
+const {beginOwnerLaunchChecklist,createOwnerApprovalExpiry}=await import("../src/batch-live.ts");
 const launch=await beginOwnerLaunchChecklist(plan,trustedRoot);
 try {
 if(process.argv.includes("--standing")){
@@ -76,6 +74,25 @@ if(process.argv.includes("--standing")){
   console.log("OWNER_STANDING_APPROVAL_CREATED:"+approvalPath);
 } else {
 if(plan.standingAuthority!==undefined)throw new Error("STANDING_SIGN_MODE_REQUIRED");
+const rehearsalOnly = process.argv.includes("--rehearse-only");
+const rl = createInterface({ input, output });
+const answer = await rl.question(rehearsalOnly
+  ? `REHEARSAL ONLY — batch ${plan.batchId} digest ${digest}. Type CANCEL to exit without signing or dispatching: `
+  : `Authorize signing frozen batch ${plan.batchId} digest ${digest}, model ${plan.model}, effort ${plan.reasoningEffort}. Type AUTHORIZE to continue: `);
+rl.close();
+if (rehearsalOnly) {
+  if (answer.trim() !== "CANCEL") throw new Error("OWNER_REHEARSAL_CANCEL_REQUIRED");
+  await launch.recheck();
+  console.log("OWNER_SIGN_REHEARSAL_COMPLETE_NO_SIGNATURE_NO_DISPATCH");
+} else {
+if (answer.trim() !== "AUTHORIZE") throw new Error("OWNER_AUTHORIZATION_NOT_CONFIRMED");
+await launch.recheck();
+const expiresAt = createOwnerApprovalExpiry(
+  plan.maxDurationSeconds,
+  Date.now(),
+  expiryBufferArgument === null ? undefined : Number(expiryBufferArgument),
+  expiresAtArgument ?? undefined
+);
 let privatePem;
 if (existsSync(privatePath)) privatePem = readFileSync(privatePath, "utf8");
 else {
@@ -85,17 +102,10 @@ else {
   writeFileSync(publicPath, keys.publicKey.export({ type: "spki", format: "pem" }), { flag: "wx", mode: 0o644 });
   console.log(`OWNER_SIGNING_IDENTITY_INITIALIZED:${publicPath}`);
 }
-const rl = createInterface({ input, output });
-const answer = await rl.question(`Authorize signing frozen batch ${plan.batchId} digest ${digest}, model ${plan.model}, effort ${plan.reasoningEffort}. Type AUTHORIZE to continue: `);
-rl.close();
-if (answer.trim() !== "AUTHORIZE") throw new Error("OWNER_AUTHORIZATION_NOT_CONFIRMED");
-if (!expiresAt || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now() + plan.maxDurationSeconds * 1000)
-  throw new Error("OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW");
-await launch.recheck();
 const record = { schema: "GACM_SIGNED_BATCH_APPROVAL_V1", status: "APPROVED", batchId: plan.batchId, authorityId: approval.authorityRecord, approverId: approval.approverId, frozenDigest: digest, expiresAt };
 const signature = sign(null, Buffer.from(canonical(record)), privatePem).toString("base64");
 writeFileSync(approvalPath, JSON.stringify({ ...record, signature }) + "\n", { flag: "wx" });
 console.log(`OWNER_BATCH_APPROVAL_CREATED:${approvalPath}`);
-
+}
 }
 } finally { await launch.release(); }

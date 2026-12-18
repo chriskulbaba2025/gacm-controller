@@ -33,6 +33,9 @@ import {isPolicyExecutor,possibleExecutorsForAttempt,parseCodexModelCatalog,eval
 import {executorSandboxConfigArgs,executorSandboxMode,probeExecutorSandbox,evaluateExecutorSandboxReadiness,type ExecutorSandboxReadiness,HOST_NETWORK_CONTROL_SCRIPT,parseHostNetworkControl} from './executor-sandbox.js';
 import {verifyExternalInputs,type ExternalInput} from './check-inputs.js';
 import {controlFor,authorizeBaseline,recordBefore,readBefore,afterVerdict} from './cp03-control.js';
+import {readCodexCapacity} from './codex-capacity.js';
+import {readObjectiveBudget,assertObjectiveBudget} from './objective-budget.js';
+import {assertReviewedTransitiveInputs,type ReviewedInputManifest} from './reviewed-verifier-inputs.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
@@ -77,6 +80,18 @@ async function git(cwd:string,...args:string[]){
  if(r.termination||r.code!==0)throw Error('GIT_CHECK_FAILED:'+r.stderr.slice(0,200));
  return r.stdout.trim();
 }
+export const SIGNED_BATCH_EXPIRY_BUFFER_SECONDS=1800;
+export function createOwnerApprovalExpiry(maxDurationSeconds:number,nowMs:number,expiryBufferSeconds?:number,explicitExpiresAt?:string){
+ if(!Number.isSafeInteger(maxDurationSeconds)||maxDurationSeconds<=0||!Number.isFinite(nowMs))throw Error('OWNER_APPROVAL_DURATION_INVALID');
+ if(expiryBufferSeconds!==undefined&&(!Number.isSafeInteger(expiryBufferSeconds)||expiryBufferSeconds<SIGNED_BATCH_EXPIRY_BUFFER_SECONDS))throw Error('OWNER_APPROVAL_EXPIRY_BUFFER_TOO_SHORT');
+ if(expiryBufferSeconds!==undefined&&explicitExpiresAt!==undefined)throw Error('OWNER_SIGN_EXPIRY_ARGUMENTS_CONFLICT');
+ const expiresAt=expiryBufferSeconds===undefined?explicitExpiresAt:
+  new Date(nowMs+(maxDurationSeconds+expiryBufferSeconds)*1000+1000).toISOString();
+ if(!expiresAt||!Number.isFinite(Date.parse(expiresAt))||
+    Date.parse(expiresAt)<=nowMs+(maxDurationSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000)
+  throw Error('OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW_AND_STARTUP_BUFFER');
+ return expiresAt;
+}
 export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStartedAt?:string){
  let dir=process.env.GACM_BATCH_APPROVAL_DIR,keyFile=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY_FILE;
  let key=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY||(keyFile?await readFile(keyFile,'utf8').catch(()=> ''):'');
@@ -95,7 +110,7 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
     r.authorityId!==p.approval.authorityRecord||r.approverId!==p.approval.approverId||
     r.frozenDigest!==digest||typeof r.expiresAt!=='string'||
     !Number.isFinite(Date.parse(r.expiresAt))||
-    Date.parse(r.expiresAt)<=Date.parse(batchStartedAt||new Date().toISOString())+p.maxDurationSeconds*1000||
+    Date.parse(r.expiresAt)<=Date.parse(batchStartedAt||new Date().toISOString())+(p.maxDurationSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000||
     typeof r.signature!=='string')return {status:'HOLD' as const,authorityId:'',digest:''};
   const {signature,...signed}=r;
   if(!verifySig(null,Buffer.from(canonical(signed)),createPublicKey(key),Buffer.from(signature,'base64')))
@@ -103,7 +118,7 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
   return {status:'PASS' as const,authorityId:r.authorityId as string,digest};
  }catch{return {status:'HOLD' as const,authorityId:'',digest:''};}
 }
-type Check={externalInputs?:ExternalInput[];expectedFailureSha256?:string;id:string;executable:'npm'|'node'|'python';args:string[];timeoutSeconds:number;inputFiles?:string[]};
+type Check={baselineExpectation?:{status:'PASS'|'EXPECTED_PRODUCT_FAILURE';evidenceContains?:string};reviewedInputs?:ReviewedInputManifest;externalInputs?:ExternalInput[];expectedFailureSha256?:string;id:string;executable:'npm'|'node'|'python';args:string[];timeoutSeconds:number;inputFiles?:string[]};
 type CheckContract={schema:'GACM_BATCH_VERIFIER_V1';checks:Check[]};
 export type AuthorityHandoff={sourcePath:string;repository:string;commit:string;source:string;digest:string;excerpt:string};
 export async function readCanonicalAuthority(sourcePath:string):Promise<AuthorityHandoff>{
@@ -134,7 +149,7 @@ export function assertTerraCodexIdentity(stderr:string,model:string,effort:strin
  * interactive controller registration is not their workspace resolver.
  * Reuse the existing core.ts per-child MCP isolation, not a global edit. */
 export function nativeExecutorContextArgs(p:BatchPlan):string[]{
- return p.projectAttachmentDigest&&p.existingWorkspace&&!p.businessDispatch&&!p.standingAuthority&&p.maxProviderSpendUsd===0
+ return !p.executionKind&&p.projectAttachmentDigest&&p.existingWorkspace&&!p.businessDispatch&&!p.standingAuthority&&p.maxProviderSpendUsd===0
   ?['-c','mcp_servers.prysm_gacm.enabled=false']:[];
 }
 export function assertNativeExecutorMcpIsolation(raw:string):'DISABLED'|'ABSENT'{
@@ -339,6 +354,7 @@ export class LiveAdapters implements BatchAdapters{
  async preflight(p:BatchPlan,s:BatchState,beforeSignature=false){
    this.batchStartedAt=s.startedAt;
    this.lastPreflightReason=s.reason;
+   if(p.objectiveBudget){const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;if(!root)throw Error('OBJECTIVE_BUDGET_PROTECTED_ROOT_REQUIRED');const ledger=await readObjectiveBudget(p,root,s.executionCount);if(s.priorRepairFamilies&&!eq(s.priorRepairFamilies,ledger.priorRepairFamilies))throw Error('OBJECTIVE_PRIOR_REPAIR_FAMILIES_DRIFT');s.priorRepairFamilies=ledger.priorRepairFamilies;}
    const priorBuilderAuthority=this.builderAuthority;
    this.builderAuthority=undefined;
   const authority=await readCanonicalAuthority(this.authorityPath);
@@ -411,7 +427,7 @@ export class LiveAdapters implements BatchAdapters{
   // Catch known deterministic verifier integrity failures before consuming a builder attempt.
   const verifierCandidate=await snapshot(this.worktree,p.startSha);
   for(const t of p.tranches){const contract=await this.contract(t);await verifyExternalInputs(contract.checks);
-   for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);await assertVerifierIntegrityAdmission(c,verifierCandidate.names,{root:this.worktree,startSha:p.startSha});}}
+   for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,p.startSha,c);await assertVerifierIntegrityAdmission(c,verifierCandidate.names,{root:this.worktree,startSha:p.startSha});}}
   await validateContextSources(p,s,this.worktree);
   if(nativeExecutorContextArgs(p).length){
    const bundle=await resolveBuilderAuthorityContext(authority.commit,async endpoint=>{
@@ -427,11 +443,14 @@ export class LiveAdapters implements BatchAdapters{
   }
    await assertOperationalReadiness({workspaceRoot:this.worktree,proofRoot:this.proof,
     dependencyStage:process.env.GACM_OFFLINE_DEPENDENCY_STAGE});
+   if(!p.executionKind){
    const auth=await cmd(process.execPath,[CODEX_CLI_JS,'login','status'],this.worktree,30000);
   if(auth.termination||auth.code||!/Logged in using ChatGPT/i.test(auth.stdout+'\n'+auth.stderr))throw Error('SUBSCRIPTION_AUTH_NOT_VERIFIED');
   // Charter F: every executor the signed policy may use must exist in the installed Codex
   // catalog with that reasoning effort. Local catalog read; no model call.
   await this.qualifyExecutorModels(p);
+  if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){const ms=this.remainingBatchMs();if(ms<=0)throw Error('BATCH_DURATION_LIMIT');const capacity=await readCodexCapacity(CODEX_CLI_JS,this.worktree,ms);await writeFile(path.join(this.proof,'codex-capacity-'+randomUUID()+'.json'),JSON.stringify({...capacity,planDigest:frozenDigest(p)})+'\n',{flag:'wx'});}
+   }
   const executables=new Set<Check['executable']>();
   const frozenChecks:Check[]=[];
   const criterionCounts=new Map<string,number>();
@@ -440,6 +459,7 @@ export class LiveAdapters implements BatchAdapters{
    // Charter B: reject incomplete instructions before any model invocation.
    assertExecutableInstructions(p,t,contract.checks);
    const baseline=this.control(t);
+   if(p.executionKind&&baseline)throw Error('DETERMINISTIC_CLOSURE_MUTATION_BASELINE_DENIED');
    if(baseline){
     const policy=await readFile(path.resolve(process.env.GACM_TRUSTED_AUTHORITY_ROOT!,p.readinessProtocol!.policyPath));
     const oracle=JSON.parse(policy.toString('utf8')).launchChecklist?.verifier;
@@ -454,7 +474,7 @@ export class LiveAdapters implements BatchAdapters{
      const gate=new ActionGate(recipe,t.id),action='launch-dry-run-'+attempt;
      const control=this.control(t);
      if(control)gate.recordResult(authorizeBaseline(gate,p,t,control.c),'EXPECTED_FAILURE',['DRY_RUN_NOT_BASELINE_EVIDENCE']);
-     gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,parameters:{tranche:t.id,model:ex.model,effort:ex.reasoningEffort,attempt}});
+     gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:p.executionKind?'DETERMINISTIC_IDENTITY':'CODEX_EXECUTE',tool:p.executionKind?'gacm-local-verifier':'codex-cli',target:p.repository,parameters:{tranche:t.id,model:ex.model,effort:ex.reasoningEffort,attempt}});
      gate.recordResult(action,'EXECUTED',['DRY_RUN_NOT_EXECUTION_EVIDENCE']);
      gate.authorize({action_id:action+'-verify',step_id:gate.currentStep.step_id,action_kind:'INDEPENDENT_VERIFY',tool:'gacm-local-verifier',target:p.repository,parameters:{tranche:t.id,contractDigest:t.verificationContractDigest,candidateDigest:p.existingWorkspace?.initialCandidateDigest??'0'.repeat(64)}});
      gate.recordResult(action+'-verify','VERIFIED',['DRY_RUN_NOT_VERIFICATION_EVIDENCE']);
@@ -463,7 +483,7 @@ export class LiveAdapters implements BatchAdapters{
    }
   }
   if(p.requiredCriteria?.some(id=>criterionCounts.get(id)!==1))throw Error('FROZEN_CRITERION_UNMAPPED_OR_AMBIGUOUS');
-  if(beforeSignature){const minimum=p.tranches.length*(p.maxSessionDurationSeconds??900)+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum+p.tranches.reduce((s,t)=>s+(this.control(t)?.c.timeoutSeconds??0),0)>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
+  if(beforeSignature){const minimum=(p.executionKind?0:p.tranches.length*(p.maxSessionDurationSeconds??900))+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum+p.tranches.reduce((s,t)=>s+(this.control(t)?.c.timeoutSeconds??0),0)>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
   for(const executable of executables){
     const exe=process.platform==='win32'&&executable==='npm'?process.execPath:executable;
     const args=process.platform==='win32'&&executable==='npm'?[await resolveNpmCliOnWindows(),'--version']:['--version'];
@@ -473,7 +493,8 @@ export class LiveAdapters implements BatchAdapters{
   }
   // Charter C: qualify the executor's ACTUAL sandbox (not only the host) before any
   // model dispatch. Local, zero provider cost; proves no workspace mutation.
-  await this.qualifyExecutorSandbox(p,executables,frozenChecks);
+  if(!p.executionKind)await this.qualifyExecutorSandbox(p,executables,frozenChecks);
+  else if(process.platform!=='win32')throw Error('DETERMINISTIC_CLOSURE_PROTECTED_VERIFIER_HOST_UNQUALIFIED');
   if(p.existingWorkspace){
    await assertSignedWorkspaceBaseline(p,s,this.worktree);
    if(beforeSignature&&this.control(p.tranches[0]))await this.qualifyCp03Baseline(p.tranches[0]);
@@ -501,7 +522,7 @@ export class LiveAdapters implements BatchAdapters{
  // Run the baseline only at the native pre-dispatch boundary. Recovery of
  // an executed action reads the earlier proof and never repeats the baseline.
  async prepareDispatch(p:BatchPlan,t:FrozenTranche){
-  this.requireBuilderAuthority(p);
+  if(!p.executionKind)this.requireBuilderAuthority(p);
   const control=this.control(t);
   if(!control)return;
   this.beforeControls.delete(t.id);
@@ -538,7 +559,7 @@ export class LiveAdapters implements BatchAdapters{
  }
  async execute(p:BatchPlan,t:FrozenTranche,attempt:number,op:string,prior:Candidate|null,mode:ExecutionMode='INDEPENDENT_CHECK_REPAIR',
   executor?:ExecutorChoice):Promise<ExecutionReceipt>{
-  this.requireBuilderAuthority(p);
+  if(!p.executionKind)this.requireBuilderAuthority(p);
   if(p.readinessProtocol&&!p.standingAuthority){
    const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
    if(!root)throw Error('READINESS_TRUSTED_ROOT_REQUIRED');
@@ -556,11 +577,22 @@ export class LiveAdapters implements BatchAdapters{
   const recipe=this.recipes.get(t.id);if(!recipe)throw Error('RECIPE_MISSING');
   const beforeControlSha256=this.beforeControls.get(t.id);
   const gate=await this.executionGate(t,recipe,beforeControlSha256);
-  const step=gate.currentStep.step_id,action=runId+'-codex';
-  gate.authorize({action_id:action,step_id:step,action_kind:'CODEX_EXECUTE',tool:'codex-cli',
+  const step=gate.currentStep.step_id,action=runId+(p.executionKind?'-identity':'-codex');
+  gate.authorize({action_id:action,step_id:step,action_kind:p.executionKind?'DETERMINISTIC_IDENTITY':'CODEX_EXECUTE',tool:p.executionKind?'gacm-local-verifier':'codex-cli',
    target:p.repository,parameters:{tranche:t.id,model:ex.model,effort:ex.reasoningEffort,attempt}});
   this.gates.set(runId,gate);
   this.before.set(runId,initial.hashes);
+  if(p.executionKind){
+   await this.assertStandingCurrent(p);
+   if(initial.digest!==p.existingWorkspace!.initialCandidateDigest)throw Error('DETERMINISTIC_CLOSURE_CANDIDATE_DRIFT');
+   const current=await snapshot(this.worktree,p.startSha);
+   if(current.digest!==initial.digest||!eq(current.hashes,initial.hashes))throw Error('DETERMINISTIC_CLOSURE_CANDIDATE_DRIFT');
+   const file=path.join(this.proof,runId+'-identity.json');
+   const evidence={schema:'GACM_DETERMINISTIC_IDENTITY_V1',planDigest:frozenDigest(p),tranche:t.id,operationId:op,attempt,sourceSha:p.startSha,candidateDigest:current.digest,modelDispatched:false,providerCalls:0};
+   const body=JSON.stringify(evidence)+'\n';await writeFile(file,body,{flag:'wx'});
+   gate.recordResult(action,'EXECUTED',[file]);
+   return {runId,candidate:{workspaceId:this.worktree,sourceSha:p.startSha,changeDigest:current.digest,changedPaths:current.names},model:'deterministic',effort:'none',status:'EXECUTED',executionKind:p.executionKind,modelDispatched:false,actualSpendUsd:0,scopeEvidence:{attempt,operationId:op,planDigest:frozenDigest(p),recipeDigest:t.executionRecipeDigest,contractDigest:t.verificationContractDigest,before:initial.hashes,logSha256:sha(body),finalSha256:sha(body)}};
+  }
   const finalFile=path.join(this.proof,runId+'-final.txt');
   if(!this.authority)throw Error('CANONICAL_GOVERNANCE_HANDOFF_MISSING');
   const failure=mode==='INDEPENDENT_CHECK_REPAIR'&&attempt>1?
@@ -577,6 +609,8 @@ export class LiveAdapters implements BatchAdapters{
     '-c','approval_policy="never"',...nativeExecutorContextArgs(p),
      '--output-last-message',finalFile,this.builderAuthority?'-':prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining),process.env,this.builderAuthority?prompt:undefined);
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
+  const tokens=[...(r.stdout+'\n'+r.stderr).matchAll(/^tokens used\s*\r?\n\s*([0-9,]+)\s*$/gmi)].map(m=>Number(m[1].replaceAll(',',''))).filter(Number.isSafeInteger);
+  await writeFile(path.join(this.proof,runId+'-usage.json'),JSON.stringify({schema:'GACM_CODEX_USAGE_V1',planDigest:frozenDigest(p),runId,model:ex.model,effort:ex.reasoningEffort,dispatchAttempted:true,reportedTokens:tokens.length===1?tokens[0]:null,tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING',maxExternalProviderSpendUsd:p.maxProviderSpendUsd})+'\n',{flag:'wx'});
   // Charter F: verify the CLI-reported model/effort for every executor (replayed against
   // 175 historical logs: 169/170 Luna + 5/5 Terra pass; the one miss is a simulated fixture).
   assertTerraCodexIdentity(r.stderr,ex.model,ex.reasoningEffort);
@@ -709,7 +743,63 @@ export class LiveAdapters implements BatchAdapters{
   if(!await scan())return {code:-1,stdout:'',stderr:'FROZEN_DEPENDENCY_LINK_SCAN_HOLD',termination:'SPAWN_ERROR'};
   return result;
  }
-  private async checks(t:FrozenTranche,reuse=new Set<string>(), authorization:
+  /** For no-write qualification and acceptance, execute the exact frozen check
+  * in the existing protected disposable verifier workspace, not the product tree.
+  * Absolute/escaping arguments and unqualified sandbox/dependencies fail closed. */
+ private async isolatedIdentityCheck(t:FrozenTranche,c:Check,baseline=false){
+  await verifyExternalInputs([c]);
+  if(!c.inputFiles?.length)throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED:'+c.id);
+  await assertDeclaredNpmInputs(this.worktree,c);
+  const before=await snapshot(this.worktree,this.plan.startSha);
+  if((baseline||this.plan.executionKind)&&before.digest!==this.plan.existingWorkspace!.initialCandidateDigest)throw Error('DETERMINISTIC_CLOSURE_CANDIDATE_DRIFT');
+  const modified=builderModifiedVerifierInputs(c,before.names);
+  if(modified.length)throw Error('DETERMINISTIC_CLOSURE_VERIFIER_INPUT_CHANGED:'+c.id+':'+modified.join(','));
+  const exe=c.executable==='npm'&&process.platform==='win32'?process.execPath:c.executable;
+  const args=c.executable==='npm'&&process.platform==='win32'?[await resolveNpmCliOnWindows(),...c.args]:c.args;
+  const ms=this.remainingBatchMs();
+  if(ms<=0)throw Error('BATCH_DURATION_LIMIT');
+  const result=await runFrozenVerifierControl(c,[],{root:this.worktree,startSha:this.plan.startSha,proofDir:this.proof,trancheId:t.id,candidateDigest:before.digest,
+   digest:async()=>(await snapshot(this.worktree,this.plan.startSha)).digest,
+   protectedRun:(_check,isolatedRoot)=>this.protectedFrozenCheck(exe,args,isolatedRoot,c.timeoutSeconds*1000,ms),
+   run:async()=>{throw Error('UNPROTECTED_VERIFIER_FORBIDDEN');}});
+  await verifyExternalInputs([c]);
+  if(!result.receipt||!['PASS','FAIL'].includes(result.status))throw Error('ISOLATED_CHECK_HOLD:'+c.id+':'+result.status+':'+result.reason+':'+(result.receipt??'NO_RECEIPT'));
+  const raw=await readFile(result.receipt),record=JSON.parse(raw.toString('utf8'));
+  const evidence=String(record.stdout)+'\n'+String(record.stderr);
+  const classification=classifyVerifierFailure({exitCode:record.termination?null:record.code,termination:record.termination??undefined,candidateBefore:before.digest,candidateAfter:(await snapshot(this.worktree,this.plan.startSha)).digest,receipt:{checkId:c.id,candidate:before.digest,after:before.digest,code:record.code,termination:record.termination,stdout:record.stdout,stderr:record.stderr},controls:{verifierIdentity:eq(record.check,c),contractIdentity:sha(canonical(await this.contract(t)))===t.verificationContractDigest,authorityCurrent:true,actionAuthorized:true,budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!record.termination,receiptIntegrity:record.schema==='GACM_FROZEN_VERIFIER_CONTROL_V1'&&record.restored===true&&record.isolated===true&&record.candidate===before.digest}});
+  if(result.status==='FAIL'&&classification!=='PRODUCT_DEFECT')throw Error('ISOLATED_CHECK_NON_PRODUCT_FAILURE:'+c.id+':'+classification+':'+result.receipt);
+  const expected=c.baselineExpectation;
+  if(baseline){
+   if(!expected||!['PASS','EXPECTED_PRODUCT_FAILURE'].includes(expected.status))throw Error('FROZEN_BASELINE_EXPECTATION_REQUIRED:'+c.id);
+   if(this.plan.executionKind&&expected.status!=='PASS')throw Error('DETERMINISTIC_BASELINE_EXPECTED_FAILURE_FORBIDDEN:'+c.id);
+   if(expected.status==='PASS'&&result.status!=='PASS')throw Error('FROZEN_BASELINE_EXPECTED_PASS:'+c.id+':'+result.receipt);
+   if(expected.status==='EXPECTED_PRODUCT_FAILURE'&&(result.status!=='FAIL'||typeof expected.evidenceContains!=='string'||expected.evidenceContains.length<8||!evidence.includes(expected.evidenceContains)))throw Error('FROZEN_BASELINE_ASSERTION_NOT_REPRODUCED:'+c.id+':'+result.receipt);
+  }
+  const confirmedProduct=result.status==='FAIL'&&(/\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError)\b|^\s*not ok\s+\d+/m.test(evidence)||(typeof expected?.evidenceContains==='string'&&expected.evidenceContains.length>=8&&evidence.includes(expected.evidenceContains)));
+  if(!baseline&&result.status==='FAIL'&&!confirmedProduct)throw Error('ISOLATED_CHECK_UNKNOWN_CAUSE:'+c.id+':'+result.receipt);
+  return {tranche:t.id,check:c.id,status:result.status,contractDigest:t.verificationContractDigest,receipt:{path:result.receipt,sha256:sha(raw)},reason:result.status==='FAIL'?verifierFailureDetail(record.stdout,record.stderr,result.receipt):''};
+ }
+ async qualifyDeterministicBaseline(){
+  if(this.plan.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1')throw Error('NATIVE_BASELINE_NOT_AUTHORIZED');
+  const expected=this.plan.existingWorkspace!.initialCandidateDigest;
+  const results:unknown[]=[],failures:string[]=[];
+  for(const t of this.plan.tranches){
+   const contract=await this.contract(t);
+   for(const c of contract.checks){
+    const before=await snapshot(this.worktree,this.plan.startSha);
+    if(before.digest!==expected)throw Error('DETERMINISTIC_BASELINE_UNSAFE_CANDIDATE_DRIFT');
+    try{results.push(await this.isolatedIdentityCheck(t,c,true));}
+    catch(e){const reason=e instanceof Error?e.message:String(e);failures.push(t.id+':'+c.id+':'+reason);results.push({tranche:t.id,check:c.id,status:'HOLD',reason});}
+    if((await snapshot(this.worktree,this.plan.startSha)).digest!==expected)throw Error('DETERMINISTIC_BASELINE_UNSAFE_CANDIDATE_DRIFT');
+   }
+  }
+  const file=path.join(this.proof,'native-deterministic-baseline.json');
+  const body=JSON.stringify({schema:'GACM_NATIVE_DETERMINISTIC_BASELINE_V1',status:failures.length?'HOLD':'PASS',planDigest:frozenDigest(this.plan),candidateDigest:expected,modelDispatched:false,providerCalls:0,results,failures})+'\n';
+  await writeFile(file,body,{flag:'wx'});
+  if(failures.length)throw Error('DETERMINISTIC_BASELINE_HOLD:'+file+':'+failures.join(' | '));
+  return {path:file,sha256:sha(body)};
+ }
+ private async checks(t:FrozenTranche,reuse=new Set<string>(), authorization:
    {kind:'GATE';gate:ActionGate;action:string;beforeSha?:string}|{kind:'STANDING_BASELINE'}|{kind:'ACCEPTED_REVALIDATION';acceptedIds:string[];beforeSha?:string}){
   const authorityNow=await readCanonicalAuthority(this.authorityPath);
   const approval=await verifyBatchApproval(this.plan,frozenDigest(this.plan),this.batchStartedAt);
@@ -736,13 +826,18 @@ export class LiveAdapters implements BatchAdapters{
     if(reusedRef&&!controlled){refs.push(reusedRef);continue;}
    await this.assertStandingCurrent(this.plan);
    if(this.plan.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);
+   if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,this.plan.startSha,c);
+   if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
+    try{const isolated=await this.isolatedIdentityCheck(t,c);refs.push(isolated.receipt.path);if(isolated.status==='FAIL')return {status:'FAIL' as const,refs,reason:c.id+':'+isolated.reason,family:'PRODUCT_DEFECT:'+c.id};continue;}
+    catch(e){const reason=e instanceof Error?e.message:String(e);const ref=path.join(this.proof,'identity-check-hold-'+t.id+'-'+c.id+'-'+randomUUID()+'.json');await writeFile(ref,JSON.stringify({status:'HOLD',reason,candidate:this.plan.existingWorkspace!.initialCandidateDigest,contract:t.verificationContractDigest})+'\n',{flag:'wx'});return {status:'HOLD' as const,refs:[...refs,ref],reason,family:'DETERMINISTIC_CHECK_HOLD'};}
+   }
    const before=await snapshot(this.worktree,this.plan.startSha);
    const exe=process.platform==='win32'&&c.executable==='npm'?process.execPath:c.executable;
    const args=process.platform==='win32'&&c.executable==='npm'?
     [await resolveNpmCliOnWindows(),...c.args]:c.args;
     const remaining=this.remainingBatchMs();
     if(remaining<=0)return {status:'HOLD' as const,refs,reason:'BATCH_DURATION_LIMIT',family:c.id};
-    const r:CommandResult=await cmd(controlled?process.execPath:exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining),controlled?cp03VerifierEnvironment():process.env).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:"SPAWN_ERROR"}));
+    const r:CommandResult=await cmd(controlled?process.execPath:exe,args,this.worktree,Math.min(c.timeoutSeconds*1000,remaining),controlled?cp03VerifierEnvironment():verifierEnvironment()).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:"SPAWN_ERROR"}));
    const after=await snapshot(this.worktree,this.plan.startSha);
    const ref=path.join(this.proof,'verify-'+t.id+'-'+c.id+'-'+Date.now()+'.json');
     await writeFile(ref,JSON.stringify({schema:'GACM_RELIABILITY_EVIDENCE_V1',check:c,code:r.code,stdout:r.stdout,stderr:r.stderr,termination:r.termination??null,
@@ -772,7 +867,7 @@ export class LiveAdapters implements BatchAdapters{
     candidateBefore:before.digest,candidateAfter:after.digest,receipt,controls});
    if(classification==='SECURITY_AUTHORITY_FAILURE')return {status:'HOLD' as const,refs,reason:'SECURITY_OR_AUTHORITY_BOUNDARY_FAILURE',family:classification};
    if(classification==='BUDGET_STOP')return {status:'HOLD' as const,refs,reason:'BUDGET_STOP',family:classification};
-   if(classification==='INFRASTRUCTURE_FAILURE')return {status:'HOLD' as const,refs,reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+(r.termination??'NO_EXIT_STATUS'),family:classification};
+   if(classification==='INFRASTRUCTURE_FAILURE')return {status:'HOLD' as const,refs,reason:'VERIFIER_INFRASTRUCTURE_UNAVAILABLE:'+c.id+':'+(r.termination??'RUNTIME_DIAGNOSTIC')+':'+verifierFailureDetail(r.stdout,r.stderr,ref),family:classification};
    if(classification==='VERIFIER_DEFECT')return {status:'HOLD' as const,refs,reason:'VERIFIER_DEFECT',family:classification};
     if(r.code===0&&classification==='UNKNOWN_EVIDENCE'){
      // Charter H: a pass whose own inputs the builder modified must also pass with the frozen (startSha) inputs.
@@ -849,7 +944,7 @@ export class LiveAdapters implements BatchAdapters{
   await this.identity();await this.assertStandingCurrent(p);
   if(!safeId.test(r.runId)&&!/^[A-Za-z0-9._-]{1,400}$/.test(r.runId))throw Error('RECOVERY_EXECUTION_IDENTITY_INVALID');
   const exactFile=async(file:string)=>{const st=await lstat(file);if(!st.isFile()||st.isSymbolicLink())throw Error('RECOVERY_EXECUTION_RECEIPT_MISSING');return readFile(file);};
-  const log=path.join(this.proof,r.runId+'-codex.log'),final=path.join(this.proof,r.runId+'-final.txt');
+  const log=path.join(this.proof,r.runId+(p.executionKind?'-identity.json':'-codex.log')),final=p.executionKind?log:path.join(this.proof,r.runId+'-final.txt');
   const rec=r.scopeEvidence;if(!rec)throw Error('RECOVERY_EXECUTION_RECEIPT_MISSING');
   const attempt=rec.attempt;
   if(rec.planDigest!==frozenDigest(p)||
@@ -858,8 +953,9 @@ export class LiveAdapters implements BatchAdapters{
      !rec.before||typeof rec.before!=='object'||Array.isArray(rec.before)||
      rec.logSha256!==sha(await exactFile(log))||rec.finalSha256!==sha(await exactFile(final)))throw Error('RECOVERY_EXECUTION_RECEIPT_DRIFT');
   if(!isPolicyExecutor(p,r.model,r.effort))throw Error('RECOVERY_EXECUTOR_NOT_AUTHORIZED_BY_SIGNED_POLICY');
-  const recipe=await this.loadRecipe(t),gate=await this.executionGate(t,recipe,rec.beforeControlSha256),action=r.runId+'-codex';
-  gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:'CODEX_EXECUTE',tool:'codex-cli',target:p.repository,
+  const recipe=await this.loadRecipe(t),gate=await this.executionGate(t,recipe,rec.beforeControlSha256),action=r.runId+(p.executionKind?'-identity':'-codex');
+  if(p.executionKind){const id=JSON.parse((await exactFile(log)).toString('utf8'));if(r.executionKind!==p.executionKind||r.modelDispatched!==false||id.schema!=='GACM_DETERMINISTIC_IDENTITY_V1'||id.planDigest!==frozenDigest(p)||id.tranche!==t.id||id.operationId!==rec.operationId||id.attempt!==attempt||id.candidateDigest!==r.candidate.changeDigest||id.modelDispatched!==false||id.providerCalls!==0)throw Error('DETERMINISTIC_RESTART_IDENTITY_DRIFT');}
+  gate.authorize({action_id:action,step_id:gate.currentStep.step_id,action_kind:p.executionKind?'DETERMINISTIC_IDENTITY':'CODEX_EXECUTE',tool:p.executionKind?'gacm-local-verifier':'codex-cli',target:p.repository,
    parameters:{tranche:t.id,model:r.model,effort:r.effort,attempt}});
   gate.recordResult(action,'EXECUTED',[log]);this.gates.set(r.runId,gate);this.before.set(r.runId,rec.before);
   await this.verifyCandidateScope(p,t,r);
@@ -945,12 +1041,13 @@ export async function assertLaunchVerifierIntegrity(p:BatchPlan,contractRoot:str
   checkContract(contract);if(sha(canonical(contract))!==t.verificationContractDigest)throw Error('CHECK_CONTRACT_DRIFT');
   if(p.verifierInputPolicy&&contract.checks.some(c=>!c.inputFiles?.length))throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');
   await verifyExternalInputs(contract.checks);
-  for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
+  for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(workspace,p.startSha,c);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
  }
  if((await snapshot(workspace,p.startSha)).digest!==before.digest)throw Error('LAUNCH_VERIFIER_INTEGRITY_CANDIDATE_DRIFT');
 }
 async function launchContext(p:BatchPlan,root:string){
  assertPlan(p);
+ if(p.projectAttachmentDigest&&!p.standingAuthority){if(p.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1')throw Error('CANONICAL_PREPARATION_REQUIRED');if(p.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1')throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');assertObjectiveBudget(p);await readObjectiveBudget(p,root);}
  if(p.projectAttachmentDigest){const a=await readCanonicalAuthority(attachedBatchStorage().authority);if(a.commit!==p.governanceCommit||a.digest!==p.governanceDigest)throw Error('ATTACHED_GOVERNANCE_SCOPE_DRIFT');}
  if(!p.originalObjective?.trim()||!p.requiredCriteria?.length||!p.existingWorkspace)throw Error('LAUNCH_FROZEN_OBJECTIVE_CRITERIA_AND_WORKSPACE_REQUIRED');
  if(!path.isAbsolute(root)||canonicalWorkspacePath(batchProofLocation(p.project,p.batchId).root)!==canonicalWorkspacePath(path.join(root,'proof')))throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
@@ -985,6 +1082,21 @@ async function readLaunchChecklistReceipt(p:BatchPlan,root:string,context:Launch
  const raw=await readFile(ref.path);if(sha(raw)!==ref.sha256)throw Error('LAUNCH_EXECUTION_EVIDENCE_DRIFT');
  const execution=JSON.parse(raw.toString('utf8'));
  if(execution.schema!=='GACM_LAUNCH_PROBE_EXECUTION_V1'||execution.planDigest!==frozenDigest(p)||execution.code!==0||execution.termination!==null||execution.before!==context.candidate.digest||execution.after!==context.candidate.digest||!eq(JSON.parse(execution.stdout.trim()),r.probe))throw Error('LAUNCH_EXECUTION_EVIDENCE_INVALID');
+ if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
+  const closure=r.nativeClosure;if(!closure||typeof closure.path!=='string'||path.dirname(closure.path)!==path.dirname(ref.path)||path.basename(closure.path)!=='native-deterministic-baseline.json')throw Error('NATIVE_DETERMINISTIC_BASELINE_REQUIRED');
+  const raw=await readFile(await physicalReadinessPath(closure.path));if(sha(raw)!==closure.sha256)throw Error('NATIVE_DETERMINISTIC_BASELINE_DRIFT');
+  const n=JSON.parse(raw.toString('utf8'));
+  if(n.schema!=='GACM_NATIVE_DETERMINISTIC_BASELINE_V1'||n.status!=='PASS'||n.planDigest!==frozenDigest(p)||n.candidateDigest!==context.candidate.digest||n.modelDispatched!==false||n.providerCalls!==0||!Array.isArray(n.results)||!Array.isArray(n.failures)||n.failures.length)throw Error('NATIVE_DETERMINISTIC_BASELINE_INVALID');
+  const expected=[];for(const t of p.tranches){const contract=JSON.parse(await readFile(path.join(root,'contracts',t.id+'.json'),'utf8')) as CheckContract;for(const c of contract.checks)expected.push({t,c});}
+  if(n.results.length!==expected.length)throw Error('NATIVE_DETERMINISTIC_BASELINE_INCOMPLETE');
+  for(let i=0;i<expected.length;i++){const {t,c}=expected[i],x=n.results[i],f=x?.receipt;
+   if(x?.tranche!==t.id||x.check!==c.id||x.contractDigest!==t.verificationContractDigest||!f||typeof f.path!=='string'||path.dirname(f.path)!==path.dirname(ref.path))throw Error('NATIVE_DETERMINISTIC_CHECK_IDENTITY');
+   const bytes=await readFile(await physicalReadinessPath(f.path));if(sha(bytes)!==f.sha256)throw Error('NATIVE_DETERMINISTIC_CHECK_DRIFT');
+   const q=JSON.parse(bytes.toString('utf8'));const expect=c.baselineExpectation;
+   if(!expect||q.schema!=='GACM_FROZEN_VERIFIER_CONTROL_V1'||q.isolated!==true||q.restored!==true||q.termination!==null||q.candidate!==context.candidate.digest||q.trancheId!==t.id||!eq(q.check,c)||q.status!==x.status)throw Error('NATIVE_DETERMINISTIC_CHECK_UNQUALIFIED');
+   if(expect.status==='PASS'?(q.status!=='PASS'||q.code!==0):expect.status==='EXPECTED_PRODUCT_FAILURE'?(!!p.executionKind||q.status!=='FAIL'||q.code===0||typeof expect.evidenceContains!=='string'||expect.evidenceContains.length<8||!(q.stdout+'\n'+q.stderr).includes(expect.evidenceContains)):true)throw Error('NATIVE_BASELINE_EXPECTATION_DRIFT');
+  }
+ }
  return r;
 }
 /** Mandatory at the common native dispatch boundary. */
@@ -1010,6 +1122,7 @@ export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
   await adapter.preflight(p,state,true);
   // Recheck live environment even when the prior exact baseline probe is reusable.
   if(await proofPathExists(receiptFile)){await readLaunchChecklistReceipt(p,resolvedRoot,ctx);return {release,recheck:()=>assertRegisteredLaunchChecklist(p,resolvedRoot)};}
+  const nativeClosure=p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'?await adapter.qualifyDeterministicBaseline():undefined;
   const spec=ctx.info.checklist,workspace=p.existingWorkspace!.workspacePath,before=await snapshot(workspace,p.startSha),environment=await launchEnvironment(p);
   if(before.digest!==ctx.candidate.digest||sha(await readFile(spec.verifier.path))!==spec.verifier.sha256)throw Error('LAUNCH_BASELINE_OR_VERIFIER_DRIFT');
   const probeEnv=verifierEnvironment();
@@ -1021,7 +1134,7 @@ export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
   if(result.code!==0||result.termination||after.digest!==before.digest||sha(await readFile(spec.verifier.path))!==spec.verifier.sha256||!eq(environment,await launchEnvironment(p)))throw Error('LAUNCH_BASELINE_EXECUTION_HOLD');
   let probe:unknown;try{probe=JSON.parse(result.stdout.trim());}catch{throw Error('LAUNCH_BASELINE_RESULT_INVALID');}
   assertLaunchProbeResult(probe,{planDigest:frozenDigest(p),sourceSha:p.startSha,candidateDigest:before.digest});
-  const receipt={schema:'GACM_EXECUTABLE_LAUNCH_RECEIPT_V1',status:'PASS',project:p.project,repository:p.repository,planDigest:frozenDigest(p),sourceSha:p.startSha,candidateDigest:before.digest,workspaceBindingSha256:p.existingWorkspace!.bindingSha256,controllerSha:ctx.controllerSha,authorityDigest:ctx.authorityDigest,artifactManifestSha256:ctx.info.artifactManifestSha256,verifierSha256:spec.verifier.sha256,environment,probe,executionEvidence:{path:executionPath,sha256:sha(await readFile(executionPath))},createdAt:new Date().toISOString(),expiresAt:ctx.info.readinessExpiresAt,modelDispatched:false,providerCalls:0,productionMutation:false};
+  const receipt={schema:'GACM_EXECUTABLE_LAUNCH_RECEIPT_V1',status:'PASS',project:p.project,repository:p.repository,planDigest:frozenDigest(p),sourceSha:p.startSha,candidateDigest:before.digest,workspaceBindingSha256:p.existingWorkspace!.bindingSha256,controllerSha:ctx.controllerSha,authorityDigest:ctx.authorityDigest,artifactManifestSha256:ctx.info.artifactManifestSha256,verifierSha256:spec.verifier.sha256,environment,probe,...(nativeClosure?{nativeClosure}:{}),executionEvidence:{path:executionPath,sha256:sha(await readFile(executionPath))},createdAt:new Date().toISOString(),expiresAt:ctx.info.readinessExpiresAt,modelDispatched:false,providerCalls:0,productionMutation:false};
   await writeFile(receiptFile,JSON.stringify(receipt,null,2)+'\n',{flag:'wx'});
   await readLaunchChecklistReceipt(p,resolvedRoot,ctx);
   return {release,recheck:()=>assertRegisteredLaunchChecklist(p,resolvedRoot)};

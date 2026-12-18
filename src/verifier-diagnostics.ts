@@ -47,6 +47,13 @@ export function classifyVerifierFailure(e:VerifierControlEvidence):VerifierFailu
  const r=e.receipt;
  if(r.checkId.length===0||r.candidate!==e.candidateBefore||r.after!==e.candidateAfter||r.code!==e.exitCode||
     r.termination!==null||typeof r.stdout!=='string'||typeof r.stderr!=='string')return 'UNKNOWN_EVIDENCE';
+ // A transport/tool failure is not a product assertion. Use concrete runtime error
+ // lines and error-code markers, not incidental words in a test title.
+ const diagnostic=r.stderr+'\n'+r.stdout;
+ if(e.exitCode!==0&&/(?:\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENOSPC|EACCES|EPERM|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND)\b|(?:Error|TypeError):[^\r\n]*fetch failed|(?:is not recognized as an internal or external command|The term [^\r\n]+ is not recognized|command not found)|Cannot find (?:module|package) ['"])/im.test(diagnostic))
+  return 'INFRASTRUCTURE_FAILURE';
+ if(e.exitCode!==0&&/(?:SyntaxError: Unexpected token|ERR_INVALID_ARG_TYPE|INVALID_(?:VERIFIER|HARNESS|RECEIPT)|MALFORMED_(?:VERIFIER|HARNESS|RECEIPT))/m.test(diagnostic))
+  return 'VERIFIER_DEFECT';
  return e.exitCode===0?'UNKNOWN_EVIDENCE':'PRODUCT_DEFECT';
 }
 

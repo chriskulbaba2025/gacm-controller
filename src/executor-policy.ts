@@ -22,7 +22,7 @@ export type ExecutorPolicy={
  /** Independent-verifier FAILs in this tranche before escalating. Default 1. */
  escalateAfterFailures?:1|2;
 };
-export type PolicyPlanShape={model:string;reasoningEffort:string;executorPolicy?:ExecutorPolicy};
+export type PolicyPlanShape={model:string;reasoningEffort:string;executorPolicy?:ExecutorPolicy;executionKind?:'DETERMINISTIC_IDENTITY_V1'};
 
 /** The established default executor. Anything else is a non-default executor and
  * inherits the restricted scope previously applied to Terra. */
@@ -39,6 +39,7 @@ const validChoice=(c:unknown):c is ExecutorChoice=>!!c&&typeof c==='object'&&!Ar
 /** Structural validation. Model existence/effort support is verified against the installed Codex catalog at preflight. */
 export function assertExecutorPolicy(p:PolicyPlanShape):void{
  const legacy={model:p.model,reasoningEffort:p.reasoningEffort};
+ if(p.executionKind==='DETERMINISTIC_IDENTITY_V1'){if(p.model!=='deterministic'||p.reasoningEffort!=='none'||p.executorPolicy!==undefined)throw Error('DETERMINISTIC_EXECUTOR_IDENTITY_DENIED');return;}
  if(p.executorPolicy===undefined){
   // Legacy plans: exactly the previously authorized pair set.
   if(!['gpt-5.6-luna','gpt-5.6-terra'].includes(p.model)||p.reasoningEffort!=='medium')throw Error('UNAUTHORIZED_MODEL_OR_EFFORT');

@@ -39,10 +39,10 @@ async function main(){
   const p=JSON.parse(await readFile(arg1,'utf8')) as BatchPlan;
   if(!p||typeof p.batchId!=='string'||typeof p.project!=='string')
    throw Error('INVALID_BATCH_PLAN');
-  const s=await runApprovedBatch(p,undefined,{confirmRecovery:rest[1],onProgress:progress?e=>{const label="["+e.phase+"] "+e.batchId+" | "+e.trancheId+" | "+e.accepted+"/"+e.total+" accepted";const detail=e.phase==="PASS"?(e.nextTrancheId?" | next: "+e.nextTrancheId+" (pending admission)":" | all tranches accepted"):e.phase==="RUNNING"?" | attempt "+e.attempt:" | "+JSON.stringify(e.reason);process.stdout.write(label+detail+"\n");}:undefined});
+  const s=await runApprovedBatch(p,undefined,{confirmRecovery:rest[1],onProgress:progress?e=>{const label="["+e.phase+"] "+p.project+" | "+e.batchId+" | "+e.trancheId+" | "+e.accepted+"/"+e.total+" accepted";const detail=e.phase==="PASS"?(e.nextTrancheId?" | next: "+e.nextTrancheId+" (pending admission)":" | all tranches accepted"):e.phase==="RUNNING"?" | attempt "+e.attempt:" | "+JSON.stringify(e.reason);process.stdout.write(label+detail+"\n");}:undefined});
   process.stdout.write(JSON.stringify({batchId:s.batchId,phase:s.phase,
    accepted:s.accepted.map(x=>x.trancheId),trancheIndex:s.trancheIndex,
-   executions:s.executionCount,reason:s.reason??null},null,2)+'\n');
+   executions:s.executionCount,executionsRemaining:Math.max(0,p.maxExecutions-s.executionCount),providerSpendUsd:s.actualSpendUsd,reason:s.reason??null,nextAction:s.phase==="COMPLETE"?"NONE":"INSPECT_NATIVE_STATUS",proofDirectory:batchProofLocation(p.project,p.batchId).proofDirectory},null,2)+'\n');
   if(s.phase!=='COMPLETE')process.exitCode=2;
   return;
  }

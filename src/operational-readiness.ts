@@ -25,6 +25,7 @@ const denied=()=>new Error("OPERATIONAL_READINESS_SYMLINK_DENIED");
 export type ReadinessPlan = {
   schema: string; batchId: string; startSha: string; approvedBranch: string;
   project: string; repository: string; originalObjective?: string; requiredCriteria?: string[]; governanceCommit?: string; continuation?: { schema:string; parentStatePath:string; parentStateSha256:string; priorContinuation?: {statePath:string;stateSha256:string}; verifiedHandoff?:unknown };
+  preparationProtocol?:'GACM_CANONICAL_PREPARATION_V1';
   model: string; reasoningEffort: string; maxExecutions: number;
   maxDurationSeconds: number; maxProviderSpendUsd: number;
   permitsProductionMutation: false; permitsPushMergeDeployPublish: false; permitsSubagents: false;
@@ -120,6 +121,11 @@ export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoo
    const x=get(path.join(root,folder,tranche.id+".json"));
    if(sha256(stable(JSON.parse(x.bytes.toString("utf8"))))!==want)throw Error("READINESS_FROZEN_ARTIFACT_DIGEST_DRIFT");
   }
+ }
+ if(plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
+  const schema=get(path.join(path.dirname(policy),'review-schema.json'));
+  const {assertNativePreparation}=await import('./plan-preparation.js');
+  assertNativePreparation(plan as import('./batch-coordinator.js').BatchPlan,policyBytes.toString('utf8'),schema.bytes.toString('utf8'));
  }
  if(plan.continuation){
   if(get(plan.continuation.parentStatePath).sha256!==plan.continuation.parentStateSha256)throw Error("READINESS_PARENT_STATE_DRIFT");

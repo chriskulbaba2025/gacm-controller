@@ -18,7 +18,7 @@
 
 The canonical approval record is Ed25519-signed UTF-8 canonical JSON of fields `schema`, `status`, `batchId`, `authorityId`, `approverId`, `frozenDigest`, `expiresAt`, excluding its `signature` base64 field. `schema` = `GACM_SIGNED_BATCH_APPROVAL_V1`; `status` must equal `APPROVED`. Tampering, expiry, deletion or revocation fails closed.
 
-The frozen batch duration may be at most `28,800` seconds (8 hours). The signed approval's `expiresAt` must be later than dispatch plus the complete frozen batch duration; an approval that expires during the window is rejected before execution. `maxSessionDurationSeconds` is a separate per-Codex-session timeout and defaults to the existing 900 seconds when omitted.
+The frozen batch duration may be at most `28,800` seconds (8 hours). The signed approval's `expiresAt` must be later than dispatch plus the complete frozen batch duration **and a 1,800-second signing/startup buffer**. The buffer does not increase the frozen execution budget. The common signer computes it after the owner's prompt and final launch recheck; the native verifier enforces the same minimum. An approval that expires within this interval is rejected before execution. `maxSessionDurationSeconds` is a separate per-Codex-session timeout and defaults to the existing 900 seconds when omitted.
 
 Independent verifier contract example:
 

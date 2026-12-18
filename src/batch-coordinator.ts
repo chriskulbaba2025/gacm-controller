@@ -18,6 +18,7 @@ export type ExecutionMode = 'INITIAL_BUILD' | 'INDEPENDENT_CHECK_REPAIR' | 'EXEC
 export type ApprovalResult = { status: BatchOutcome; authorityId: string; digest: string };
 export type Candidate = { workspaceId: string; sourceSha: string; changeDigest: string; changedPaths: string[] };
 export type ExecutionReceipt = { runId: string; candidate: Candidate; model: string; effort: string; status: 'EXECUTED' | 'BLOCKED'; failureReason?: string;
+  executionKind?:'DETERMINISTIC_IDENTITY_V1'; modelDispatched?:boolean;
   /** Evidence-based executor failure class (label only; see executor-failure.ts). */
   failureClass?: string; failureEvidence?: {path:string;sha256:string}; actualSpendUsd?: number; scopeEvidence?: {beforeControlSha256?:string;attempt:number;operationId:string;planDigest:string;recipeDigest:string;contractDigest:string;before:Record<string,string>;logSha256:string;finalSha256:string} };
 export type VerificationReceipt = { status: BatchOutcome; issuerRole: string; runId: string; changeDigest: string; contractDigest: string; evidenceRefs: string[]; defectFamily?: string; reason?: string;
@@ -40,6 +41,9 @@ export type BatchPlan = {
   existingWorkspace?: SignedExistingWorkspace;
   contextBinding?:ContextBinding;
   verifierInputPolicy?:'GACM_REVIEWED_INPUT_MANIFEST_V1';
+  executionKind?:'DETERMINISTIC_IDENTITY_V1';
+  preparationProtocol?:'GACM_CANONICAL_PREPARATION_V1';
+  objectiveBudget?:import('./objective-budget.js').ObjectiveBudget;
   originalObjective?: string; requiredCriteria?: string[];
   projectAttachmentDigest?: string; governanceCommit?: string; governanceDigest?: string;
   businessDispatch?: 'BUSINESS_MCP_V1';
@@ -58,7 +62,7 @@ export type BatchPlan = {
 export type BatchState = {
   schema: 'GACM_SEQUENTIAL_BATCH_STATE_V1'; batchId: string; frozenDigest: string;
   phase: Phase; trancheIndex: number; attempts: Record<string,number>;
-  familyAttempts: Record<string,number>; executionCount: number; startedAt: string;
+  familyAttempts: Record<string,number>; priorRepairFamilies?:Record<string,number>; executionCount: number; startedAt: string;
   reservedSpendUsd: number; actualSpendUsd: number;
   inFlight: {trancheId:string;operationId:string;runId?:string;receipt?:ExecutionReceipt;verificationRetries?:number;
     /** Executor selected for this attempt by the signed policy (Charter F). */
@@ -141,11 +145,12 @@ export function assertPlan(plan:BatchPlan):void {
   }
   if(plan.verifierInputPolicy!==undefined&&plan.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1')throw Error('INVALID_VERIFIER_INPUT_POLICY');
   assertExecutorPolicy(plan);
+  if(plan.executionKind!==undefined&&(plan.executionKind!=='DETERMINISTIC_IDENTITY_V1'||plan.model!=='deterministic'||plan.reasoningEffort!=='none'||plan.executorPolicy!==undefined||!plan.existingWorkspace||!plan.projectAttachmentDigest||!plan.readinessProtocol||plan.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1'||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined||plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||plan.tranches.some(t=>!t.forbiddenPaths.includes('**')||t.maxAttempts!==1)))throw Error('DETERMINISTIC_CLOSURE_SCOPE_DENIED');
   // Any non-default executor (Terra or any other model/effort), whether it starts the
   // tranche or is the signed escalation target, is an explicit signed-plan selection.
   // Existing signed Luna batches are never escalated. Restrict non-default executors
   // to the verified local product admission mechanism (previously Terra-only).
-  if(usesNonDefaultExecutor(plan)){
+  if(!plan.executionKind&&usesNonDefaultExecutor(plan)){
     const scopeError=usesModel(plan,'gpt-5.6-terra')?'UNAUTHORIZED_TERRA_SCOPE':'UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE';
     const r=plan.readinessProtocol;
     if(!plan.projectAttachmentDigest||!plan.existingWorkspace||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined||
@@ -391,7 +396,8 @@ export class BatchCoordinator {
         if(!this.adapters.reconcileExecutionEffect)return stop('EXECUTOR_EFFECT_RECONCILIATION_UNAVAILABLE');
         const effect=await this.adapters.reconcileExecutionEffect(plan,s);
         if(effect!=='NO_EFFECT')return stop(effect==='UNKNOWN'?'EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED':'EXECUTOR_EFFECT_ALREADY_RECONCILED');
-        s.attempts[pending.id]=Math.max(0,(s.attempts[pending.id]||1)-1);s.executionCount=Math.max(0,s.executionCount-1);
+        // A durable execution intent consumes its attempt even when no file effect is observed.
+        // NO_EFFECT is not proof of zero model usage; never reset the ledger.
         s.outcomes.push({operationId:s.inFlight.operationId,kind:'BUILDER',status:'NO_EFFECT_RECONCILED'});
         s.inFlight=null;s.phase='PENDING';await this.store.save(s);
       }else if(s.inFlight.receipt.status!=='EXECUTED')return stop('EXECUTOR_EFFECT_RECONCILIATION_UNRESOLVED');
@@ -448,6 +454,7 @@ export class BatchCoordinator {
           s.actualSpendUsd+=receipt.actualSpendUsd;
         } else if(estimate>0)return stop('COST_RECEIPT_UNAVAILABLE');
         if(receipt.model!==executor.model||receipt.effort!==executor.reasoningEffort)return stop('EXECUTOR_MODEL_DRIFT');
+        if(plan.executionKind&&(receipt.executionKind!==plan.executionKind||receipt.modelDispatched!==false||receipt.candidate.changeDigest!==plan.existingWorkspace!.initialCandidateDigest))return stop('DETERMINISTIC_CLOSURE_RECEIPT_DRIFT');
         if(receipt.candidate.sourceSha!==plan.startSha||!receipt.candidate.workspaceId||
            !/^[a-f0-9]{64}$/.test(receipt.candidate.changeDigest)||
            (s.lastCandidate&&s.lastCandidate.workspaceId!==receipt.candidate.workspaceId))
@@ -500,6 +507,7 @@ export class BatchCoordinator {
         }
         if(result.status==='HOLD')return stop(retryOverride??(result.reason||'INDEPENDENT_VERIFICATION_HOLD'));
         if(result.status!=='FAIL')return stop('UNKNOWN_VERIFICATION_RESULT');
+        if(plan.executionKind)return stop('DETERMINISTIC_CLOSURE_INDEPENDENT_CHECK_FAILED:'+(result.reason??'UNSPECIFIED'));
         // Charter F: a FAIL that the verifier attributes to anything other than a product
         // defect is not model-fixable; stop for intervention instead of spending another attempt.
         if(plan.executorPolicy&&!verificationFailIsModelFixable(result))
@@ -508,7 +516,7 @@ export class BatchCoordinator {
         const family=result.defectFamily||'UNCLASSIFIED_VERIFICATION_FAILURE';
         s.familyAttempts[family]=(s.familyAttempts[family]||0)+1;
         await this.store.save(s);
-        if(s.familyAttempts[family]>=3)return stop('THREE_FAILED_REPAIRS_RESET_DIAGNOSIS_REQUIRED');
+        if(s.familyAttempts[family]+(s.priorRepairFamilies?.[family]??0)>=3)return stop('THREE_FAILED_REPAIRS_RESET_DIAGNOSIS_REQUIRED');
         if(attempt>=tranche.maxAttempts)return stop('TRANCHE_REPAIR_BOUND_EXHAUSTED');
       }
       return s;
