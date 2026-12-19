@@ -47,14 +47,19 @@ export function classifyVerifierFailure(e:VerifierControlEvidence):VerifierFailu
  const r=e.receipt;
  if(r.checkId.length===0||r.candidate!==e.candidateBefore||r.after!==e.candidateAfter||r.code!==e.exitCode||
     r.termination!==null||typeof r.stdout!=='string'||typeof r.stderr!=='string')return 'UNKNOWN_EVIDENCE';
+ return classifyVerifierDiagnostic(e.exitCode,r.stdout,r.stderr);
+}
+
+/** Classify output only; this never establishes authority, receipt integrity or dispatch permission. */
+export function classifyVerifierDiagnostic(exitCode:number,stdout:string,stderr:string):VerifierFailureClass{
  // A transport/tool failure is not a product assertion. Use concrete runtime error
  // lines and error-code markers, not incidental words in a test title.
- const diagnostic=r.stderr+'\n'+r.stdout;
- if(e.exitCode!==0&&/(?:\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENOSPC|EACCES|EPERM|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND)\b|(?:Error|TypeError):[^\r\n]*fetch failed|(?:is not recognized as an internal or external command|The term [^\r\n]+ is not recognized|command not found)|Cannot find (?:module|package) ['"])/im.test(diagnostic))
+ const diagnostic=stderr+'\n'+stdout;
+ if(exitCode!==0&&/(?:\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENOSPC|EACCES|EPERM|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND)\b|(?:Error|TypeError):[^\r\n]*fetch failed|(?:is not recognized as an internal or external command|The term [^\r\n]+ is not recognized|command not found)|Cannot find (?:module|package) ['"])/im.test(diagnostic))
   return 'INFRASTRUCTURE_FAILURE';
- if(e.exitCode!==0&&/(?:SyntaxError: Unexpected token|ERR_INVALID_ARG_TYPE|INVALID_(?:VERIFIER|HARNESS|RECEIPT)|MALFORMED_(?:VERIFIER|HARNESS|RECEIPT))/m.test(diagnostic))
+ if(exitCode!==0&&/(?:SyntaxError: Unexpected token|ERR_INVALID_ARG_TYPE|INVALID_(?:VERIFIER|HARNESS|RECEIPT)|MALFORMED_(?:VERIFIER|HARNESS|RECEIPT))/m.test(diagnostic))
   return 'VERIFIER_DEFECT';
- return e.exitCode===0?'UNKNOWN_EVIDENCE':'PRODUCT_DEFECT';
+ return exitCode===0?'UNKNOWN_EVIDENCE':'PRODUCT_DEFECT';
 }
 
 export type ReliabilityVerificationClass =

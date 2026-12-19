@@ -8,7 +8,7 @@ import {BatchCoordinator,JsonBatchStateStore,canonical,type BatchAdapters,type B
   type ExecutionMode,
   type Candidate,type FrozenTranche,type ExecutionReceipt,type VerificationReceipt} from './batch-coordinator.js';
 import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,executionBusy} from './execution-lock.js';
-import {verifierFailureDetail,classifyVerifierFailure,type VerifierFailureClass} from './verifier-diagnostics.js';
+import {verifierFailureDetail,classifyVerifierFailure,classifyVerifierDiagnostic,type VerifierFailureClass} from './verifier-diagnostics.js';
 import {verifierScratch,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierIntegrityReason,assertDeclaredNpmInputs,assertVerifierIntegrityAdmission} from './verifier-integrity.js';
 import {DependencySnapshotCache} from './dependency-snapshot.js';
 import {resolveBuilderAuthorityContext,formatBuilderAuthorityContext,builderAuthorityManifest,type BuilderAuthorityContext} from './builder-authority-context.js';
@@ -300,11 +300,25 @@ export async function assertSignedWorkspaceBaseline(p:BatchPlan,s:Pick<BatchStat
   throw Error('CANDIDATE_CHANGED_ON_CONTINUATION');
  return current;
 }
+/** Verify that canonical evidence is a regular physical sibling in the protected proof directory. */
+async function assertIndependentProofFile(proof:string,file:string){
+ if(path.dirname(file)!==proof)throw Error('INDEPENDENT_FAILURE_RECEIPT_PATH_DRIFT');
+ const dir=await physicalReadinessPath(proof),actual=await physicalReadinessPath(file),st=await lstat(file);
+ if(!st.isFile()||st.isSymbolicLink()||canonicalWorkspacePath(path.dirname(actual))!==canonicalWorkspacePath(dir))
+  throw Error('INDEPENDENT_FAILURE_RECEIPT_TYPE_DRIFT');
+}
+function confirmedProductFailure(check:Check,evidence:string):boolean{
+ const expected=check.baselineExpectation;
+ return /\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError)\b|^\s*not ok\s+\d+/m.test(evidence)||
+  (typeof expected?.evidenceContains==='string'&&expected.evidenceContains.length>=8&&evidence.includes(expected.evidenceContains));
+}
 /** Recovery reads the exact controller-owned failed-check receipt, not model
  * commentary. A missing or mismatched receipt must not spend another retry. */
-export async function readIndependentFailure(proof:string,p:BatchPlan,t:FrozenTranche,attempt:number,prior:Candidate|null){
+export async function readIndependentFailure(proof:string,p:BatchPlan,t:FrozenTranche,attempt:number,prior:Candidate|null,contract?:CheckContract){
  const runId=p.batchId+'-'+t.id+'-'+attempt;
  const file=path.join(proof,runId+'-independent-failure.json');
+ const canonicalReceipt=p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1';
+ if(canonicalReceipt)await assertIndependentProofFile(proof,file);
  const record=JSON.parse(await readFile(file,'utf8'));
  const familyParts=typeof record.family==='string'?record.family.split(':'):[];
  const failureClass=familyParts.length===2?familyParts[0]:undefined;
@@ -316,6 +330,39 @@ export async function readIndependentFailure(proof:string,p:BatchPlan,t:FrozenTr
     typeof record.family!=='string'||(!safeId.test(record.family)&&!typedFamily)||!checkId||!safeId.test(checkId)||typeof record.reason!=='string'||record.reason.length>12500||
     !Array.isArray(record.evidenceRefs)||record.evidenceRefs.length===0)throw Error('INDEPENDENT_FAILURE_EVIDENCE_IDENTITY_DRIFT');
  const ref=record.evidenceRefs.at(-1);
+ if(canonicalReceipt){
+  if(!contract||record.family!=='PRODUCT_DEFECT:'+checkId)throw Error('INDEPENDENT_FAILURE_CANONICAL_CONTRACT_REQUIRED');
+  checkContract(contract);
+  const matches=contract.checks.filter(c=>c.id===checkId);
+  if(sha(canonical(contract))!==t.verificationContractDigest||matches.length!==1)throw Error('INDEPENDENT_FAILURE_CANONICAL_CONTRACT_DRIFT');
+  const check=matches[0],prefix='verifier-control-'+t.id+'-'+checkId+'-';
+  if(typeof ref!=='string'||path.dirname(ref)!==proof||!path.basename(ref).startsWith(prefix)||
+     !/^\d+\.json$/.test(path.basename(ref).slice(prefix.length)))throw Error('INDEPENDENT_FAILURE_RECEIPT_PATH_DRIFT');
+  await assertIndependentProofFile(proof,ref);
+  const failed=JSON.parse(await readFile(ref,'utf8'));
+  if(failed.schema!=='GACM_FROZEN_VERIFIER_CONTROL_V1'||failed.trancheId!==t.id||!eq(failed.check,check)||
+     failed.candidate!==prior.changeDigest||failed.baselineSha!==p.startSha||failed.restored!==true||failed.isolated!==true||
+     failed.status!=='FAIL'||failed.dependencyChanged!==false||!Array.isArray(failed.frozenInputs)||failed.frozenInputs.length!==0||
+     !Number.isSafeInteger(failed.code)||failed.code<=0||failed.termination!==null||
+     typeof failed.stdout!=='string'||typeof failed.stderr!=='string')
+   throw Error('INDEPENDENT_FAILURE_RECEIPT_IDENTITY_DRIFT');
+  const journal=failed.journal,journalPrefix='verifier-control-journal-'+t.id+'-'+checkId+'-';
+  if(typeof journal!=='string'||path.dirname(journal)!==proof||!path.basename(journal).startsWith(journalPrefix)||
+     !/^\d+\.json$/.test(path.basename(journal).slice(journalPrefix.length)))throw Error('INDEPENDENT_FAILURE_JOURNAL_PATH_DRIFT');
+  await assertIndependentProofFile(proof,journal);
+  const j=JSON.parse(await readFile(journal,'utf8'));
+  if(j.schema!=='GACM_ISOLATED_VERIFIER_JOURNAL_V1'||j.candidateDigest!==prior.changeDigest||j.baselineSha!==p.startSha||
+     typeof j.root!=='string'||canonicalWorkspacePath(j.root)!==canonicalWorkspacePath(prior.workspaceId)||
+     j.candidateModified!==false||!Array.isArray(j.files)||j.files.length!==0)throw Error('INDEPENDENT_FAILURE_JOURNAL_IDENTITY_DRIFT');
+  // The protected record attests the historical result; classify diagnostics only.
+  // Current action authority and budget remain the coordinator's independent gates.
+  const classified=classifyVerifierDiagnostic(failed.code,failed.stdout,failed.stderr);
+  if(classified!=='PRODUCT_DEFECT'||!confirmedProductFailure(check,failed.stdout+'\n'+failed.stderr))
+   throw Error('INDEPENDENT_FAILURE_NON_PRODUCT_EVIDENCE');
+  const reason=checkId+':'+verifierFailureDetail(failed.stdout,failed.stderr,ref);
+  if(reason!==record.reason)throw Error('INDEPENDENT_FAILURE_RECEIPT_CONTENT_DRIFT');
+  return reason;
+ }
  if(typeof ref!=='string'||path.dirname(ref)!==proof||!path.basename(ref).startsWith('verify-'+t.id+'-'+checkId+'-')||!ref.endsWith('.json'))
   throw Error('INDEPENDENT_FAILURE_RECEIPT_PATH_DRIFT');
  const s=await lstat(ref);if(!s.isFile()||s.isSymbolicLink())throw Error('INDEPENDENT_FAILURE_RECEIPT_TYPE_DRIFT');
@@ -633,7 +680,7 @@ export class LiveAdapters implements BatchAdapters{
   const finalFile=path.join(this.proof,runId+'-final.txt');
   if(!this.authority)throw Error('CANONICAL_GOVERNANCE_HANDOFF_MISSING');
   const failure=mode==='INDEPENDENT_CHECK_REPAIR'&&attempt>1?
-   await readIndependentFailure(this.proof,p,t,attempt-1,prior):undefined;
+   await readIndependentFailure(this.proof,p,t,attempt-1,prior,p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'?await this.contract(t):undefined):undefined;
   const basePrompt=buildCodexPrompt(p,t,attempt,failure,mode,this.authority,this.contracts.get(t.id)?.checks,
    this.sandboxReadiness?.probe?{pipedChildProcess:this.sandboxReadiness.probe.pipedChildProcess,affectedChecks:this.sandboxReadiness.affectedChecks,constraints:this.sandboxReadiness.constraints}:undefined,this.builderAuthority);
   const historical=contextFailureSummary(this.lastPreflightReason);
@@ -821,7 +868,7 @@ export class LiveAdapters implements BatchAdapters{
    if(expected.status==='PASS'&&result.status!=='PASS')throw Error('FROZEN_BASELINE_EXPECTED_PASS:'+c.id+':'+result.receipt);
    if(expected.status==='EXPECTED_PRODUCT_FAILURE'&&(result.status!=='FAIL'||typeof expected.evidenceContains!=='string'||expected.evidenceContains.length<8||!evidence.includes(expected.evidenceContains)))throw Error('FROZEN_BASELINE_ASSERTION_NOT_REPRODUCED:'+c.id+':'+result.receipt);
   }
-  const confirmedProduct=result.status==='FAIL'&&(/\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError)\b|^\s*not ok\s+\d+/m.test(evidence)||(typeof expected?.evidenceContains==='string'&&expected.evidenceContains.length>=8&&evidence.includes(expected.evidenceContains)));
+  const confirmedProduct=result.status==='FAIL'&&confirmedProductFailure(c,evidence);
   if(!baseline&&result.status==='FAIL'&&!confirmedProduct)throw Error('ISOLATED_CHECK_UNKNOWN_CAUSE:'+c.id+':'+result.receipt);
   return {tranche:t.id,check:c.id,status:result.status,contractDigest:t.verificationContractDigest,receipt:{path:result.receipt,sha256:sha(raw)},reason:result.status==='FAIL'?verifierFailureDetail(record.stdout,record.stderr,result.receipt):''};
  }
