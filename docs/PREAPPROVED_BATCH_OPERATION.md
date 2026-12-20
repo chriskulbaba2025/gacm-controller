@@ -18,6 +18,18 @@
 
 The canonical approval record is Ed25519-signed UTF-8 canonical JSON of fields `schema`, `status`, `batchId`, `authorityId`, `approverId`, `frozenDigest`, `expiresAt`, excluding its `signature` base64 field. `schema` = `GACM_SIGNED_BATCH_APPROVAL_V1`; `status` must equal `APPROVED`. Tampering, expiry, deletion or revocation fails closed.
 
+### Local Codex execution
+
+For a new unsigned, attached, zero-spend local Codex draft, omit both duration fields and leave the approval digest empty. Native preparation freezes `"maxDurationSeconds":"UNTIL_OUTCOME_V1"` before independent review. An explicit marker is also valid. A session duration conflicts with this policy. A previously prepared numeric plan needs a fresh preparation and review before new local signing. Never edit or re-sign an existing grant. Never reset counters when preparing a successor.
+
+The worker runs without a batch deadline, a session timer or a silence cutoff. Status reports `deadline: null`. Completion still requires independent verification and revalidation of accepted work. Failed repairs, exhausted attempts, sign-in requirements, unknown effects, scope or authority drift and cost violations still stop progress. Only confirmed and reconciled recovery may proceed where required. Probe, dependency and verifier limits still apply to their own operations.
+
+The owner prompt displays the verified readiness expiry. The signer reuses it for the approval unless the owner specifies an earlier UTC value with `-ApprovalExpiresAtUtc`. The original strict 1,800-second admission buffer applies. No renewal occurs automatically. Expiry or revocation blocks further authorized actions, verification and acceptance at the existing gates. It does not schedule a process kill. A completed process alone cannot approve its result.
+
+### Previously signed numeric plans and other execution types
+
+Existing numeric approvals keep their signed limits. Business dispatch, standing authority, deterministic identity checks and paid plans cannot select the new policy.
+
 The frozen batch duration may be at most `28,800` seconds (8 hours). The signed approval's `expiresAt` must be later than dispatch plus the complete frozen batch duration **and a 1,800-second signing/startup buffer**. The buffer does not increase the frozen execution budget. The common signer computes it after the owner's prompt and final launch recheck, adding a 300-second handoff margin to computed expiry. The native verifier enforces the same strict minimum at dispatch; the margin does not expand the execution budget. The native controller rechecks the exact signed authorization after executable readiness under its existing execution lock and uses that admission instant as the batch clock. A refused initial approval creates no batch proof or execution attempt. Existing proof is retained without replay. An approval that expires within this interval is rejected before execution. `maxSessionDurationSeconds` is a separate per-Codex-session timeout and defaults to the existing 900 seconds when omitted.
 
 Independent verifier contract example:

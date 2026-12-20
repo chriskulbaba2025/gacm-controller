@@ -6,6 +6,7 @@ import path from 'node:path';
 import {normalizeProjectRemote,sameProjectRemote} from './project-authority-registry.js';
 import {HELD_CONTINUATION_SCHEMA} from './operational-readiness.js';
 import {assertBatchStateConsistency,canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
+import {approvalCoversBatchWindow} from './execution-timing.js';
 /** One additional execution, explicitly frozen in the ordinary owner-signed successor.
  * No new signature scheme, refund, or alternate objective identity. */
 export type ObjectiveBudgetAmendment={schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1';familyId:string;successorBatchId:string;parentBatchId:string;parentFrozenDigest:string;parentStateSha256:string;previousCeiling:number;newCeiling:number;priorExecutions:number};
@@ -56,8 +57,7 @@ async function assertHistoricalOwnerApproval(root:string,item:HistoricalBudget){
  if(typeof p.approval.authorityRecord!=='string'||!safe.test(p.approval.authorityRecord)||p.standingAuthority!==undefined)throw Error('OBJECTIVE_AMENDMENT_PARENT_APPROVAL_INVALID:'+p.batchId);
  try{
   const r=await readExact(path.join(root,'approvals',p.approval.authorityRecord+'.json'));
-  const start=Date.parse(s.startedAt),expiry=Date.parse(r.expiresAt);
-  if(r.schema!=='GACM_SIGNED_BATCH_APPROVAL_V1'||r.status!=='APPROVED'||r.batchId!==p.batchId||r.authorityId!==p.approval.authorityRecord||r.approverId!==p.approval.approverId||r.frozenDigest!==frozenDigest(p)||typeof r.expiresAt!=='string'||!Number.isFinite(start)||!Number.isFinite(expiry)||!Number.isSafeInteger(p.maxDurationSeconds)||p.maxDurationSeconds<=0||expiry<=start+(p.maxDurationSeconds+1800)*1000||typeof r.signature!=='string')throw Error('HISTORICAL_APPROVAL_RECORD_INVALID');
+  if(r.schema!=='GACM_SIGNED_BATCH_APPROVAL_V1'||r.status!=='APPROVED'||r.batchId!==p.batchId||r.authorityId!==p.approval.authorityRecord||r.approverId!==p.approval.approverId||r.frozenDigest!==frozenDigest(p)||typeof r.expiresAt!=='string'||!approvalCoversBatchWindow(p.maxDurationSeconds,r.expiresAt,s.startedAt)||typeof r.signature!=='string')throw Error('HISTORICAL_APPROVAL_RECORD_INVALID');
   const {signature,...signed}=r,key=await readExactBytes(path.join(root,'keys','owner-public.pem'));
   if(!verify(null,Buffer.from(canonical(signed)),createPublicKey(key),Buffer.from(signature,'base64')))throw Error('HISTORICAL_APPROVAL_SIGNATURE_INVALID');
  }catch{throw Error('OBJECTIVE_AMENDMENT_PARENT_APPROVAL_INVALID:'+p.batchId);}

@@ -20,12 +20,12 @@ export type ReliabilityStatusInput = {
  batchId:string; originalObjective:string; phase:string; totalCheckpoints:number;
  acceptedCheckpointIds:string[]; currentCheckpointId:string|null; candidateDigest:string;
  executionCount:number; maxExecutions:number; currentAttempts:number; maxAttempts:number;
- reasonClass:string; reason:string; nextAllowedAction:string; deadline:string; evidenceRefs:string[];
+ reasonClass:string; reason:string; nextAllowedAction:string; deadline:string|null; evidenceRefs:string[];
 };
 export type ReliabilityStatus = {
  batchId:string; originalObjective:string; phase:string; totalCheckpoints:number; acceptedCount:number;
  currentCheckpointId:string|null; candidateDigest:string; executions:number; executionsRemaining:number;
- attemptsRemaining:number; reasonClass:string; reason:string; nextAllowedAction:string; deadline:string;
+ attemptsRemaining:number; reasonClass:string; reason:string; nextAllowedAction:string; deadline:string|null;
  evidenceRefs:string[];
 };
 export function buildReliabilityStatus(input:ReliabilityStatusInput):ReliabilityStatus{

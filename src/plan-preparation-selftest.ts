@@ -34,6 +34,21 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
   await writeFile(path.join(input,'launch-verifier.mjs'),'throw Error("fixture verifier must not be dispatched by preparation");\n');
   for(const tranche of p.tranches){await save('contracts/'+tranche.id+'.json',contract);await save('recipes/'+tranche.id+'.json',recipe);}
   const output=path.join(dir,'staged');
+  await t.test('native CLI freezes outcome-driven unsigned drafts without a timer or signature',async()=>{
+   const draft=structuredClone(p);Reflect.deleteProperty(draft,'maxDurationSeconds');
+   await save('draft-plan.json',draft);
+   const staged=path.join(dir,'staged-untimed');
+   try{
+   const r=spawnSync(process.execPath,['--import','tsx','src/batch-cli.ts','prepare',input,staged],{cwd:process.cwd(),env:{...process.env,GACM_TRUSTED_AUTHORITY_ROOT:authority},encoding:'utf8',timeout:30000,windowsHide:true});
+    assert.equal(r.status,0,r.stderr||r.stdout);
+    const prepared=JSON.parse(await readFile(path.join(staged,'plans',p.batchId+'.json'),'utf8')) as BatchPlan;
+    assert.equal(prepared.maxDurationSeconds,'UNTIL_OUTCOME_V1');
+    assert.equal(prepared.maxSessionDurationSeconds,undefined);
+    assert.equal(prepared.approval.frozenDigest,frozenDigest(prepared));
+    assert.deepEqual(await readdir(path.join(authority,'approvals')),[]);
+    assert.deepEqual(await readdir(path.join(authority,'proof')),[]);
+   }finally{await save('draft-plan.json',p);}
+  });
   await t.test('actual CLI prepares all artifacts; no authority or provider dispatch',async()=>{
    const r=spawnSync(process.execPath,['--import','tsx','src/batch-cli.ts','prepare',input,output],{cwd:process.cwd(),env:{...process.env,GACM_TRUSTED_AUTHORITY_ROOT:authority},encoding:'utf8',timeout:30000,windowsHide:true});
    assert.equal(r.status,0,r.stderr||r.stdout);

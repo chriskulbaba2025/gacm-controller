@@ -27,7 +27,7 @@ export type ReadinessPlan = {
   project: string; repository: string; originalObjective?: string; requiredCriteria?: string[]; governanceCommit?: string; continuation?: { schema:string; parentStatePath:string; parentStateSha256:string; priorContinuation?: {statePath:string;stateSha256:string}; verifiedHandoff?:unknown };
   preparationProtocol?:'GACM_CANONICAL_PREPARATION_V1';
   model: string; reasoningEffort: string; maxExecutions: number;
-  maxDurationSeconds: number; maxProviderSpendUsd: number;
+  maxDurationSeconds: import('./execution-timing.js').BatchDuration; maxProviderSpendUsd: number;
   permitsProductionMutation: false; permitsPushMergeDeployPublish: false; permitsSubagents: false;
   tranches: Array<{id:string; verificationContractDigest:string; executionRecipeDigest:string; maxAttempts:number; allowedPaths:string[]; forbiddenPaths:string[]}>;
   approval: { authorityRecord:string; approverId:string; frozenDigest:string };

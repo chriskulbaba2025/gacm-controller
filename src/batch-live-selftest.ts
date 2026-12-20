@@ -166,6 +166,13 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
   /OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW_AND_STARTUP_BUFFER/);
  assert.doesNotThrow(()=>createOwnerApprovalExpiry(windowSeconds,fixedNow,undefined,
   new Date(fixedNow+(windowSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000+1000).toISOString()));
+ // A signed approval can cover admission and still be expired at resume.
+ const priorStart=new Date(Date.now()-86400000).toISOString();
+ const elapsedRecord={...record,expiresAt:new Date(Date.now()-1000).toISOString()};
+ const elapsedSignature=sign(null,Buffer.from(canonical(elapsedRecord)),privateKey).toString('base64');
+ await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...elapsedRecord,signature:elapsedSignature}));
+ assert.equal(approvalCoversBatchWindow(plan.maxDurationSeconds,elapsedRecord.expiresAt,priorStart),true);
+ assert.equal((await verifyBatchApproval(plan as any,plan.approval.frozenDigest,priorStart)).status,'HOLD');
  const shortLived={...record,expiresAt:new Date(Date.now()+60_000).toISOString()};
  const shortSignature=sign(null,Buffer.from(canonical(shortLived)),privateKey).toString('base64');
  await writeFile(path.join(approvalDir,plan.approval.authorityRecord+'.json'),JSON.stringify({...shortLived,signature:shortSignature}));

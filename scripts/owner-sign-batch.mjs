@@ -1,5 +1,6 @@
 import { generateKeyPairSync, sign, verify, createPublicKey } from "node:crypto";
 import { canonical, frozenDigest, assertPlan } from "../src/batch-coordinator.ts";
+import { UNTIL_OUTCOME, approvalExpiryForSigning } from "../src/execution-timing.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -19,10 +20,11 @@ async function validateReadiness(plan) {
  await validateReadinessReceipt(plan,root);
  const controllerRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
  const currentSha=execFileSync("git",["-C",controllerRoot,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
- await validateReadinessReceipt(plan,root,new Date(),currentSha);
+ const readiness=await validateReadinessReceipt(plan,root,new Date(),currentSha,plan.maxDurationSeconds===UNTIL_OUTCOME);
  if(typeof plan.originalObjective!=="string"||!plan.originalObjective.trim()||!Array.isArray(plan.requiredCriteria)||!plan.requiredCriteria.length||
  plan.requiredCriteria.some(x=>typeof x!=="string"||!x.trim())||new Set(plan.requiredCriteria).size!==plan.requiredCriteria.length)
  throw Error("READINESS_FROZEN_OBJECTIVE_CRITERIA_REQUIRED");
+ return readiness;
 }
 const planPath = arg("--plan");
 const approvalPath = arg("--approval");
@@ -40,7 +42,7 @@ const {approval}=plan;
 const digest=frozenDigest(plan);
 if (approval.frozenDigest !== digest) throw new Error(`PLAN_DIGEST_MISMATCH:${digest}`);
 // This is intentionally before any private/public key read, generation, or approval write.
-await validateReadiness(plan);
+const readiness=await validateReadiness(plan);
 assertPlan(plan);
 const trustedRootValue = process.env.GACM_TRUSTED_AUTHORITY_ROOT;
 const trustedRoot = trustedRootValue ? path.resolve(trustedRootValue) : "";
@@ -52,6 +54,15 @@ if (!trustedRoot || !same(path.dirname(planPath), path.join(trustedRoot, "plans"
     !same(privatePath, path.join(trustedRoot, "keys", "owner-private.pem")))
   throw new Error("READINESS_IO_PATH_ROLE_INVALID");
 const {beginOwnerLaunchChecklist,createOwnerApprovalExpiry}=await import("../src/batch-live.ts");
+let signingExpiry=expiresAtArgument ?? undefined;
+if (plan.projectAttachmentDigest && !plan.executionKind && plan.maxProviderSpendUsd === 0) {
+  if (plan.maxDurationSeconds !== UNTIL_OUTCOME) throw new Error("PREPARE_NEW_UNTIL_OUTCOME_PLAN_BEFORE_SIGNING");
+  signingExpiry=approvalExpiryForSigning(readiness?.readinessExpiresAt,signingExpiry);
+  createOwnerApprovalExpiry(plan.maxDurationSeconds, Date.now(),
+    expiryBufferArgument === null ? undefined : Number(expiryBufferArgument), signingExpiry);
+  console.log(JSON.stringify({execution:UNTIL_OUTCOME,approvalExpiresAt:signingExpiry,
+    maxExecutions:plan.maxExecutions,maxProviderSpendUsd:plan.maxProviderSpendUsd}));
+}
 const launch=await beginOwnerLaunchChecklist(plan,trustedRoot);
 try {
 if(process.argv.includes("--standing")){
@@ -94,7 +105,7 @@ const expiresAt = createOwnerApprovalExpiry(
   plan.maxDurationSeconds,
   Date.now(),
   expiryBufferArgument === null ? undefined : Number(expiryBufferArgument),
-  expiresAtArgument ?? undefined
+  signingExpiry
 );
 let privatePem;
 if (existsSync(privatePath)) privatePem = readFileSync(privatePath, "utf8");

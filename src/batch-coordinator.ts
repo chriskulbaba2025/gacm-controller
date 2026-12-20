@@ -4,6 +4,7 @@
  * execution, independent verification and deterministic scope checks.
  */
 import { createHash } from 'node:crypto';
+import {UNTIL_OUTCOME,batchDeadlineMs,validDuration,type BatchDuration} from './execution-timing.js';
 import type {ContextBinding} from './context-integrity.js';
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -54,7 +55,7 @@ export type BatchPlan = {
   /** Owner-signed model choice and escalation (Charter F). Absent => legacy single-model behaviour. */
   executorPolicy?: ExecutorPolicy;
   readinessProtocol?: {schema:string;policyDigest:string;receiptPath:string;policyPath:string;minimumIndependentScore:number};
-  maxExecutions: number; maxDurationSeconds: number; maxSessionDurationSeconds?: number;
+  maxExecutions: number; maxDurationSeconds: BatchDuration; maxSessionDurationSeconds?: number;
   maxProviderSpendUsd: number; estimatedProviderSpendUsd?: number;
   permitsProductionMutation: false; permitsPushMergeDeployPublish: false; permitsSubagents: false;
   tranches: FrozenTranche[];
@@ -204,9 +205,14 @@ export function assertPlan(plan:BatchPlan):void {
       plan.permitsPushMergeDeployPublish!==false||plan.permitsSubagents!==false)
     throw Error('UNAUTHORIZED_SIDE_EFFECT_OR_COST');
   if(!Number.isSafeInteger(plan.maxExecutions)||plan.maxExecutions<1||plan.maxExecutions>100||
-      !Number.isSafeInteger(plan.maxDurationSeconds)||plan.maxDurationSeconds<1||plan.maxDurationSeconds>28800||
-      (plan.maxSessionDurationSeconds!==undefined&&(!Number.isSafeInteger(plan.maxSessionDurationSeconds)||
-       plan.maxSessionDurationSeconds<1||plan.maxSessionDurationSeconds>3600||plan.maxSessionDurationSeconds>plan.maxDurationSeconds)))
+      !validDuration(plan.maxDurationSeconds))throw Error('INVALID_BATCH_BOUNDS');
+  if(plan.maxDurationSeconds===UNTIL_OUTCOME){
+    if(plan.maxSessionDurationSeconds!==undefined||plan.executionKind!==undefined||
+       plan.standingAuthority!==undefined||plan.businessDispatch!==undefined||
+       !plan.projectAttachmentDigest||plan.maxProviderSpendUsd!==0)
+      throw Error('OUTCOME_EXECUTION_REQUIRES_LOCAL_ATTACHED_ZERO_SPEND_CODEX');
+  }else if(plan.maxSessionDurationSeconds!==undefined&&(!Number.isSafeInteger(plan.maxSessionDurationSeconds)||
+       plan.maxSessionDurationSeconds<1||plan.maxSessionDurationSeconds>3600||plan.maxSessionDurationSeconds>plan.maxDurationSeconds))
     throw Error('INVALID_BATCH_BOUNDS');
   if(!Array.isArray(plan.tranches)||plan.tranches.length<2||plan.tranches.length>plan.maxExecutions)
     throw Error('INVALID_BATCH_LENGTH');
@@ -223,7 +229,7 @@ export function assertPlan(plan:BatchPlan):void {
        !/^[a-f0-9]{64}$/.test(w.governanceDigest)||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(w.principalId)||
        plan.businessDispatch!=='BUSINESS_MCP_V1'||plan.project!=='prysm'||!plan.existingWorkspace||
        plan.maxExecutions!==2||plan.tranches.length!==2||plan.tranches.some(t=>t.maxAttempts!==1)||
-       plan.maxDurationSeconds>3600||(plan.maxSessionDurationSeconds??900)>600||
+       plan.maxDurationSeconds===UNTIL_OUTCOME||plan.maxDurationSeconds>3600||(plan.maxSessionDurationSeconds??900)>600||
        !/^standing-[a-z0-9][a-z0-9-]{1,80}[a-z0-9]$/.test(plan.approval.authorityRecord))
       throw Error('STANDING_WORKFLOW_SCOPE_DENIED');
   }
@@ -292,8 +298,9 @@ export class BatchCoordinator {
     private readonly now:()=>Date=()=>new Date(),private readonly onProgress?:(event:BatchProgress)=>void){}
   // Progress is informational only: no UI callback can grant authority or change a durable outcome.
   private progress(event:BatchProgress){try{this.onProgress?.(Object.freeze(event));}catch{/* preserve the native state and outcome */}}
-  private expired(plan:BatchPlan,state:BatchState):boolean{
-    return this.now().getTime()-Date.parse(state.startedAt)>=plan.maxDurationSeconds*1000;
+  private expired(plan:BatchPlan,state:Pick<BatchState,'startedAt'>):boolean{
+    const deadline=batchDeadlineMs(plan.maxDurationSeconds,state.startedAt);
+    return deadline!==null&&this.now().getTime()>=deadline;
   }
   /** `confirmRecovery`: operator's exact failure-class token asserting a blocked cause was corrected (Charter E). */
   async run(plan:BatchPlan,options:{confirmRecovery?:string;initialStartedAt?:string}={}):Promise<BatchState>{
@@ -303,7 +310,11 @@ export class BatchCoordinator {
   private async runLocked(plan:BatchPlan,options:{confirmRecovery?:string;initialStartedAt?:string}={}):Promise<BatchState>{
     const digest=frozenDigest(plan);
     const prior=await this.store.load(plan.batchId);
-    if(options.initialStartedAt!==undefined){const timestamp=Date.parse(options.initialStartedAt),now=this.now().getTime();if(prior||!Number.isFinite(timestamp)||timestamp>now||now-timestamp>=plan.maxDurationSeconds*1000)throw Error('NATIVE_INITIAL_ADMISSION_CLOCK_INVALID');}
+    if(options.initialStartedAt!==undefined){
+      const timestamp=Date.parse(options.initialStartedAt),now=this.now().getTime();
+      if(prior||!Number.isFinite(timestamp)||timestamp>now||this.expired(plan,{startedAt:options.initialStartedAt}))
+        throw Error('NATIVE_INITIAL_ADMISSION_CLOCK_INVALID');
+    }
     let s:BatchState=prior??{schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:plan.batchId,frozenDigest:digest,
       phase:'PENDING',trancheIndex:0,attempts:{},familyAttempts:{},executionCount:0,startedAt:options.initialStartedAt??this.now().toISOString(),
       reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null,intents:[],outcomes:[]};

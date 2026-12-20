@@ -2,6 +2,7 @@
 # All JavaScript is passed by file path; never use node -e or inline JavaScript here.
 param(
   [Parameter(Mandatory=$true)][string]$Plan,
+  [string]$ApprovalExpiresAtUtc,
   [switch]$RehearseOnly
 )
 $ErrorActionPreference='Stop'
@@ -49,8 +50,17 @@ try{
  $signArgs=@('--import','tsx','scripts/owner-sign-batch.mjs',
    '--plan',$Plan,'--approval',$approval,
    '--private-key',(Join-Path $Authority 'keys\owner-private.pem'),
-   '--public-key',(Join-Path $Authority 'keys\owner-public.pem'),
-   '--expiry-buffer-seconds','1800')
+   '--public-key',(Join-Path $Authority 'keys\owner-public.pem'))
+ if([string]$p.maxDurationSeconds -ceq 'UNTIL_OUTCOME_V1'){
+  # By default the signer reuses the expiry of the validated readiness receipt.
+  if($PSBoundParameters.ContainsKey('ApprovalExpiresAtUtc')){
+   if([string]::IsNullOrWhiteSpace($ApprovalExpiresAtUtc)){throw 'EXPLICIT_OWNER_APPROVAL_EXPIRY_UTC_REQUIRED'}
+   $signArgs+=@('--expires-at',$ApprovalExpiresAtUtc)
+  }
+ }else{
+  if($PSBoundParameters.ContainsKey('ApprovalExpiresAtUtc')){throw 'UNEXPECTED_APPROVAL_EXPIRY_FOR_TIMED_PLAN'}
+  $signArgs+=@('--expiry-buffer-seconds','1800')
+ }
  if($RehearseOnly){
   $signArgs+=@('--rehearse-only')
   & node @signArgs

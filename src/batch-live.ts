@@ -1,5 +1,6 @@
 /** GACM opt-in live adapters. Requires signed human approval, verified subscription and exact test contracts. */
 import {createHash,createPublicKey,randomUUID,verify as verifySig} from 'node:crypto';
+import {UNTIL_OUTCOME,SIGNED_BATCH_EXPIRY_BUFFER_SECONDS,approvalCoversBatchWindow,batchDeadlineMs,codexTimeoutMs,validDuration,type BatchDuration} from './execution-timing.js';
 import {spawn} from 'node:child_process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {mkdir,mkdtemp,lstat,readFile,stat,writeFile,rm,symlink} from 'node:fs/promises';
@@ -78,7 +79,7 @@ function verifierEnvironment(){return Object.fromEntries(Object.entries(process.
 export function cp03VerifierEnvironment():NodeJS.ProcessEnv {
  return {...verifierEnvironment(),NODE_NO_WARNINGS:'1'};
 }
-export async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,env:NodeJS.ProcessEnv=process.env,input?:string){
+export async function cmd(exe:string,args:string[],cwd:string,timeoutMs:number|null=120000,env:NodeJS.ProcessEnv=process.env,input?:string){
  return new Promise<CommandResult>((resolve,reject)=>{
   const child=spawn(exe,args,{cwd,shell:false,windowsHide:true,env:{...env,GIT_TERMINAL_PROMPT:'0',npm_config_offline:'true'}});
   // EOF is required for bounded non-interactive execution. For Codex's '-'
@@ -88,7 +89,8 @@ export async function cmd(exe:string,args:string[],cwd:string,timeoutMs=120000,e
   child.stdin?.end(input,'utf8');
   const out:Buffer[]=[],err:Buffer[]=[];
   let timedOut=false;
-  const timer=setTimeout(()=>{timedOut=true;child.kill();},timeoutMs);
+  // A completion-driven Codex child has no timer. Never pass a sentinel delay to Node.
+  const timer=timeoutMs===null?undefined:setTimeout(()=>{timedOut=true;child.kill();},timeoutMs);
   child.stdout?.on('data',(b:Buffer)=>out.push(b));child.stderr?.on('data',(b:Buffer)=>err.push(b));
   child.once('error',e=>{clearTimeout(timer);reject(e);});
   child.once('close',(n,signal)=>{clearTimeout(timer);if(input!==undefined&&inputError&&!timedOut){reject(Error('NATIVE_EXECUTOR_STDIN_FAILED:'+inputError.message));return;}resolve({code:n??-1,stdout:Buffer.concat(out).toString('utf8'),
@@ -113,18 +115,16 @@ async function git(cwd:string,...args:string[]){
  if(r.termination||r.code!==0)throw Error('GIT_CHECK_FAILED:'+r.stderr.slice(0,200));
  return r.stdout.trim();
 }
-export const SIGNED_BATCH_EXPIRY_BUFFER_SECONDS=1800;
+export {SIGNED_BATCH_EXPIRY_BUFFER_SECONDS,approvalCoversBatchWindow} from './execution-timing.js';
 /** Additional signing-to-native-admission margin; does not enlarge the signed execution window. */
 export const SIGNED_BATCH_HANDOFF_MARGIN_SECONDS=300;
-export function approvalCoversBatchWindow(maxDurationSeconds:number,expiresAt:string,startedAt:string):boolean{
- const expiry=Date.parse(expiresAt),start=Date.parse(startedAt);
- return Number.isSafeInteger(maxDurationSeconds)&&maxDurationSeconds>0&&Number.isFinite(expiry)&&Number.isFinite(start)&&expiry>start+(maxDurationSeconds+SIGNED_BATCH_EXPIRY_BUFFER_SECONDS)*1000;
-}
-export function createOwnerApprovalExpiry(maxDurationSeconds:number,nowMs:number,expiryBufferSeconds?:number,explicitExpiresAt?:string){
- if(!Number.isSafeInteger(maxDurationSeconds)||maxDurationSeconds<=0||!Number.isFinite(nowMs))throw Error('OWNER_APPROVAL_DURATION_INVALID');
+export function createOwnerApprovalExpiry(maxDurationSeconds:BatchDuration,nowMs:number,expiryBufferSeconds?:number,explicitExpiresAt?:string){
+ if(!validDuration(maxDurationSeconds)||!Number.isFinite(nowMs))throw Error('OWNER_APPROVAL_DURATION_INVALID');
  if(expiryBufferSeconds!==undefined&&(!Number.isSafeInteger(expiryBufferSeconds)||expiryBufferSeconds<SIGNED_BATCH_EXPIRY_BUFFER_SECONDS))throw Error('OWNER_APPROVAL_EXPIRY_BUFFER_TOO_SHORT');
  if(expiryBufferSeconds!==undefined&&explicitExpiresAt!==undefined)throw Error('OWNER_SIGN_EXPIRY_ARGUMENTS_CONFLICT');
- const expiresAt=expiryBufferSeconds===undefined?explicitExpiresAt:
+ if(maxDurationSeconds===UNTIL_OUTCOME&&(!explicitExpiresAt||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(explicitExpiresAt)))
+  throw Error('EXPLICIT_OWNER_APPROVAL_EXPIRY_UTC_REQUIRED');
+ const expiresAt=expiryBufferSeconds===undefined||maxDurationSeconds===UNTIL_OUTCOME?explicitExpiresAt:
   new Date(nowMs+(maxDurationSeconds+expiryBufferSeconds+SIGNED_BATCH_HANDOFF_MARGIN_SECONDS)*1000+1000).toISOString();
  if(!expiresAt||!approvalCoversBatchWindow(maxDurationSeconds,expiresAt,new Date(nowMs).toISOString()))
   throw Error('OWNER_APPROVAL_EXPIRY_MUST_COVER_BATCH_WINDOW_AND_STARTUP_BUFFER');
@@ -148,6 +148,7 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
     r.authorityId!==p.approval.authorityRecord||r.approverId!==p.approval.approverId||
     r.frozenDigest!==digest||typeof r.expiresAt!=='string'||
     !approvalCoversBatchWindow(p.maxDurationSeconds,r.expiresAt,batchStartedAt||new Date().toISOString())||
+    Date.parse(r.expiresAt)<=Date.now()||
     typeof r.signature!=='string')return {status:'HOLD' as const,authorityId:'',digest:''};
   const {signature,...signed}=r;
   if(!verifySig(null,Buffer.from(canonical(signed)),createPublicKey(key),Buffer.from(signature,'base64')))
@@ -400,8 +401,10 @@ export class LiveAdapters implements BatchAdapters{
   private batchStartedAt:string|undefined;
  private lastPreflightReason:string|undefined;
   private remainingBatchMs(){
+   // Probes and verifiers retain their own finite ceilings even without a batch deadline.
    if(!this.batchStartedAt)return Number.MAX_SAFE_INTEGER;
-   return Date.parse(this.batchStartedAt)+this.plan.maxDurationSeconds*1000-Date.now();
+   const deadline=batchDeadlineMs(this.plan.maxDurationSeconds,this.batchStartedAt);
+   return deadline===null?Number.MAX_SAFE_INTEGER:deadline-Date.now();
   }
  private async assertStandingCurrent(p:BatchPlan){
   if(!p.standingAuthority&&!p.projectAttachmentDigest)return;
@@ -567,7 +570,7 @@ export class LiveAdapters implements BatchAdapters{
    }
   }
   if(p.requiredCriteria?.some(id=>criterionCounts.get(id)!==1))throw Error('FROZEN_CRITERION_UNMAPPED_OR_AMBIGUOUS');
-  if(beforeSignature){const minimum=(p.executionKind?0:p.tranches.length*(p.maxSessionDurationSeconds??900))+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum+p.tranches.reduce((s,t)=>s+(this.control(t)?.c.timeoutSeconds??0),0)>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
+  if(beforeSignature&&p.maxDurationSeconds!==UNTIL_OUTCOME){const minimum=(p.executionKind?0:p.tranches.length*(p.maxSessionDurationSeconds??900))+p.tranches.reduce((sum,t,i)=>sum+(p.tranches.length-i)*(this.contracts.get(t.id)!.checks.reduce((n,c)=>n+c.timeoutSeconds,0)),0);if(minimum+p.tranches.reduce((s,t)=>s+(this.control(t)?.c.timeoutSeconds??0),0)>p.maxDurationSeconds)throw Error('LAUNCH_EXECUTION_WINDOW_INFEASIBLE');}
   for(const executable of executables){
     const exe=process.platform==='win32'&&executable==='npm'?process.execPath:executable;
     const args=process.platform==='win32'&&executable==='npm'?[await resolveNpmCliOnWindows(),'--version']:['--version'];
@@ -686,12 +689,11 @@ export class LiveAdapters implements BatchAdapters{
   const historical=contextFailureSummary(this.lastPreflightReason);
   const prompt=appendPriorStateBeforeFormat(basePrompt,historical);
   await this.assertStandingCurrent(p);
-   const remaining=this.remainingBatchMs();
-   if(remaining<=0)throw Error('BATCH_DURATION_LIMIT');
+   const timeout=codexTimeoutMs(p.maxDurationSeconds,p.maxSessionDurationSeconds,this.remainingBatchMs());
    const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',ex.model,
     '-c','model_reasoning_effort="'+ex.reasoningEffort+'"','--sandbox',executorSandboxMode(p),...executorSandboxConfigArgs(p),
     '-c','approval_policy="never"',...nativeExecutorContextArgs(p),
-     '--output-last-message',finalFile,this.builderAuthority?'-':prompt],this.worktree,Math.min((p.maxSessionDurationSeconds??900)*1000,remaining),process.env,this.builderAuthority?prompt:undefined);
+     '--output-last-message',finalFile,this.builderAuthority?'-':prompt],this.worktree,timeout,process.env,this.builderAuthority?prompt:undefined);
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');
   const tokens=[...(r.stdout+'\n'+r.stderr).matchAll(/^tokens used\s*\r?\n\s*([0-9,]+)\s*$/gmi)].map(m=>Number(m[1].replaceAll(',',''))).filter(Number.isSafeInteger);
    await writeUsageReceiptOnce(path.join(this.proof,runId+'-usage.json'),{schema:'GACM_CODEX_USAGE_V1',planDigest:frozenDigest(p),runId,operationId:op,model:ex.model,effort:ex.reasoningEffort,dispatchAttempted:true,reportedTokens:tokens.length===1?tokens[0]:null,tokenSource:'CLI_REPORTED_NOT_SUBSCRIPTION_BILLING',maxExternalProviderSpendUsd:p.maxProviderSpendUsd});

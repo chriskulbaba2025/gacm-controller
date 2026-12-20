@@ -696,7 +696,7 @@ HARD CONSTRAINTS:
 - Maximum three failed repairs in the same defect family; then stop and report the reset requirement.
 - Use targeted tests during repair. Do not run broad regression unless the objective explicitly requires it.
 - For compatible Node built-in tests, use normal test isolation by default. If the exact targeted command fails before test execution with Node \`spawn EPERM\`, retry that same command with \`--test-isolation=none\` as an execution-compatibility fallback only. Do not use this fallback for other failures, do not silently reduce coverage, and report PASS only when the tests themselves exit 0.
-- For PRYSM: reach a verifiable source edit or completed targeted check promptly; if no meaningful action is emitted inside the controller early-progress window, it stops the run with BLOCKED, not PASS.
+- For PRYSM, report verifiable source edits and completed checks. Inactivity is diagnostic only.
 - Missing evidence is not negative evidence. Preserve PASS / FAIL / HOLD and UNKNOWN / PARTIAL / UNAVAILABLE semantics.
 - No network-dependent shell actions.
 - Write proof to: ${path.join(proofDir, "PROOF.md")}
@@ -970,11 +970,11 @@ export async function startCodexRun(
   child.once("close",()=>{childClosed=true;if(abortedBeforePrompt)void releaseExecution();});
 
   // S2: JSONL telemetry is evidence, not proof of successful code or tests.
-  // Apply the rolling progress gate to PRYSM only; other project launch paths stay unchanged.
+  // Retain PRYSM progress observations without imposing a run or silence deadline.
   const progressStarted = Date.now();
   const progress = new ProgressWindow(progressStarted);
   const timestamp = (value: number | null) => value === null ? null : new Date(value).toISOString();
-  let progressStopReason: StopReason | null = null;
+  let progressWarning: StopReason | null = null;
   let tokenUsage: { inputTokens: number; outputTokens: number; cachedInputTokens: number } | null = null;
   let progressRemainder = "";
   if (project === "prysm") {
@@ -991,25 +991,18 @@ export async function startCodexRun(
     });
   }
   const watchdog = project === "prysm" ? setInterval(() => {
-    if (terminalHandled || progressStopReason !== null) return;
+    if (terminalHandled || progressWarning !== null) return;
     const now = Date.now();
     const stop = progress.evaluate(now);
     if (!stop) return;
-    progressStopReason = stop;
+    progressWarning = stop;
     // This file is controller-authored, separate from Codex proof or terminal evidence.
-    void writeFile(path.join(proofDir, "progress-stop.json"), JSON.stringify({
+    void writeFile(path.join(proofDir, "progress-warning.json"), JSON.stringify({
       runId, reason: stop, observedAt: new Date(now).toISOString(),
       firstMeaningfulAt: timestamp(progress.firstMeaningfulAt),
       lastMeaningfulAt: timestamp(progress.lastMeaningfulAt), tokenUsage: tokenUsage || "UNAVAILABLE",
-      result: "BLOCKED", source: "GACM_CONTROLLER_S2"
+      level: "WARNING", source: "GACM_CONTROLLER_S2"
     }, null, 2) + "\n", "utf8").catch(() => undefined);
-    if (child.pid) {
-      void execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-        windowsHide: true, timeout: 10_000
-      }).catch(() => { child.kill(); });
-    } else {
-      child.kill();
-    }
   }, 5_000) : null;
 
   child.on("error", async (error) => {
@@ -1092,10 +1085,7 @@ export async function startCodexRun(
       }
     } catch {}
 
-    if (progressStopReason !== null) {
-      finalText = `RESULT: BLOCKED\nBLOCKER: GACM S2 stopped this run: ${progressStopReason}. No verified edit/test progress within the bounded window.\nNEXT ACTION: Inspect progress-stop.json and codex-stdout.log for this exact run; do not retry automatically.\n`;
-    }
-    status.state = progressStopReason !== null ? "BLOCKED" : classifyGovernedResult(
+    status.state = classifyGovernedResult(
       code,
       cancelledRuns.has(runId),
       finalText,
@@ -1108,7 +1098,7 @@ export async function startCodexRun(
           lastMeaningfulAt: timestamp(progress.lastMeaningfulAt),
           elapsedMs: Date.now() - progressStarted,
           tokenUsage: tokenUsage || "UNAVAILABLE",
-          controllerStop: progressStopReason,
+          controllerStop: null, progressWarning,
           outputEventsAvailable: progress.lastEventAt > progressStarted,
           source: "GACM_CONTROLLER_S2"
         }, null, 2) + "\n", "utf8");

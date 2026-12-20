@@ -3,6 +3,7 @@
  * register anything under the protected root. The signer still validates the
  * actual reviewed, registered evidence before any prompt. */
 import {createHash} from 'node:crypto';
+import {UNTIL_OUTCOME} from './execution-timing.js';
 import path from 'node:path';
 import {canonical,frozenDigest,assertPlan,type BatchPlan} from './batch-coordinator.js';
 import {assertExecutableLaunchChecklist,LAUNCH_PROBES,registeredReadinessManifestPath,physicalReadinessPath,type ExecutableLaunchChecklist} from './operational-readiness.js';
@@ -25,6 +26,10 @@ export function buildNativePreparation(draft:BatchPlan,verifier:ExecutableLaunch
  const policy={schema:'GACM_DESIGN_READINESS_PROTOCOL_V1',launchChecklist};
  const policyBytes=json(policy);
  const plan:BatchPlan=structuredClone(draft);
+ // Only an unsigned draft can acquire a default. Never coerce a signed grant or mixed bounds.
+ if(plan.maxDurationSeconds===undefined&&plan.maxSessionDurationSeconds===undefined&&
+    !plan.executionKind&&plan.projectAttachmentDigest&&!plan.businessDispatch&&!plan.standingAuthority&&
+    plan.maxProviderSpendUsd===0&&!plan.approval.frozenDigest)plan.maxDurationSeconds=UNTIL_OUTCOME;
  plan.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
  if(!/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId))throw Error('PREPARATION_BATCH_ID_INVALID');
  if(plan.approval.authorityRecord!==plan.batchId)throw Error('PREPARATION_APPROVAL_IDENTITY_MISMATCH');

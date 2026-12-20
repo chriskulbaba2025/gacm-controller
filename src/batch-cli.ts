@@ -12,6 +12,7 @@ import {projectConfig} from './config.js';
 import {batchLeaseStatus} from './execution-lock.js';
 import {resolveContinuation,type ContinuationDecision} from './continuation.js';
 import {parseExecutorBlockedReason} from './executor-failure.js';
+import {batchDeadlineMs} from './execution-timing.js';
 
 /** Status-first continuation from CURRENT native state. Read-only. */
 export async function inspectContinuation(plan:BatchPlan,confirmRecovery?:string):Promise<ContinuationDecision>{
@@ -99,6 +100,7 @@ async function main(){
    reasonClass==='AUTHORITY'?'OWNER_AUTHORIZATION_REQUIRED':
    reasonClass==='INFRASTRUCTURE'?'RETRY_VERIFICATION':
    reasonClass==='UNKNOWN'?'HOLD':'REVIEW_STATUS';
+  const deadline=batchDeadlineMs(plan.maxDurationSeconds,s.startedAt);
   const projection=buildReliabilityStatus({batchId:s.batchId,
    originalObjective:plan.originalObjective??plan.tranches[0]?.objective??'',phase:s.phase,
    totalCheckpoints:plan.tranches.length,acceptedCheckpointIds:s.accepted.map(x=>x.trancheId),
@@ -106,7 +108,7 @@ async function main(){
    maxExecutions:plan.maxExecutions,currentAttempts:current?(s.attempts[current]??0):0,
    maxAttempts:current?(plan.tranches[s.trancheIndex]?.maxAttempts??0):0,
    reasonClass,reason,nextAllowedAction,
-   deadline:new Date(new Date(s.startedAt).getTime()+plan.maxDurationSeconds*1000).toISOString(),
+   deadline:deadline===null?null:new Date(deadline).toISOString(),
    evidenceRefs:s.accepted.flatMap(x=>x.evidenceRefs)});
   process.stdout.write(JSON.stringify({...s,...projection,continuation},null,2)+'\n');
   return;
