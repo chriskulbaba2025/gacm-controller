@@ -75,6 +75,9 @@ if(process.argv.includes("--standing")){
 } else {
 if(plan.standingAuthority!==undefined)throw new Error("STANDING_SIGN_MODE_REQUIRED");
 const rehearsalOnly = process.argv.includes("--rehearse-only");
+if(plan.objectiveBudget?.amendment){
+  console.log(JSON.stringify({objectiveBudgetAmendment:plan.objectiveBudget.amendment,alreadyConsumed:plan.objectiveBudget.amendment.priorExecutions,remaining:plan.objectiveBudget.maxTotalExecutions-plan.objectiveBudget.amendment.priorExecutions,maxExecutionsInThisSuccessor:plan.maxExecutions},null,2));
+}
 const rl = createInterface({ input, output });
 const answer = await rl.question(rehearsalOnly
   ? `REHEARSAL ONLY — batch ${plan.batchId} digest ${digest}. Type CANCEL to exit without signing or dispatching: `

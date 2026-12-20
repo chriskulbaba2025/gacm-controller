@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import {createHash} from 'node:crypto';
+import {createHash,generateKeyPairSync,sign} from 'node:crypto';
 import {mkdtemp,mkdir,readFile,writeFile,rm,realpath} from 'node:fs/promises';
-import {frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
+import {canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
 import {objectiveFamilyId,readObjectiveBudget} from './objective-budget.js';
 import {sameProjectRemote} from './project-authority-registry.js';
 const h=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
@@ -64,6 +64,84 @@ test('native objective continuation accounting cannot reset consumed attempts or
    p.continuation.parentStateSha256=await store(state);freeze(p);
    p.continuation.parentStatePath=path.join(root,'outside-proof.json');freeze(p);
    await assert.rejects(readObjectiveBudget(p,root),/OBJECTIVE_CONTINUATION_PARENT_SCOPE_DENIED/);
+  });
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('owner-signed amendment permits precisely one additional cumulative attempt without rewriting history',async t=>{
+ const root=await realpath(await mkdtemp(path.join(os.tmpdir(),'charter-budget-amendment-')));
+ const proof=path.join(root,'proof'),plans=path.join(root,'plans'),approvals=path.join(root,'approvals'),keys=path.join(root,'keys');
+ const key=generateKeyPairSync('ed25519');
+ const start=new Date().toISOString(),expiry=new Date(Date.parse(start)+7200000).toISOString();
+ const record=(p:BatchPlan)=>({schema:'GACM_SIGNED_BATCH_APPROVAL_V1',status:'APPROVED',batchId:p.batchId,authorityId:p.approval.authorityRecord,approverId:p.approval.approverId,frozenDigest:frozenDigest(p),expiresAt:expiry});
+ const signed=async(p:BatchPlan)=>{const r=record(p);const value={...r,signature:sign(null,Buffer.from(canonical(r)),key.privateKey).toString('base64')};await writeFile(path.join(approvals,p.approval.authorityRecord+'.json'),JSON.stringify(value));return value;};
+ const persist=async(p:BatchPlan,count:number,families:Record<string,number>)=>{
+  freeze(p);const base=path.join(proof,'BATCH-'+p.batchId),file=path.join(base,'state',p.batchId+'.json');
+  await mkdir(path.dirname(file),{recursive:true});await writeFile(path.join(plans,p.batchId+'.json'),JSON.stringify(p));await writeFile(path.join(base,'frozen-plan.json'),JSON.stringify(p));
+  const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:p.batchId,frozenDigest:p.approval.frozenDigest,phase:'HOLD',trancheIndex:0,attempts:{ONE:count},familyAttempts:families,executionCount:count,startedAt:start,reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null};
+  await writeFile(file,JSON.stringify(state));await signed(p);return {file,digest:h(await readFile(file)),state};
+ };
+ try{
+  for(const dir of [proof,plans,approvals,keys])await mkdir(dir);
+  await writeFile(path.join(keys,'owner-public.pem'),key.publicKey.export({type:'spki',format:'pem'}));
+  const parent=plan('amend-parent');parent.objectiveBudget!.maxTotalExecutions=2;
+  const prior=await persist(parent,1,{'PRODUCT_DEFECT:fixture':1});
+  const child=plan('amend-child');child.continuation={schema:'GACM_CONTINUATION_V1',parentStatePath:prior.file,parentStateSha256:prior.digest};
+  child.objectiveBudget={...child.objectiveBudget!,maxTotalExecutions:3,priorBatchIds:[parent.batchId],amendment:{schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1',familyId:objectiveFamilyId(child),successorBatchId:child.batchId,parentBatchId:parent.batchId,parentFrozenDigest:frozenDigest(parent),parentStateSha256:prior.digest,previousCeiling:2,newCeiling:3,priorExecutions:1}};freeze(child);
+  await t.test('exact parent, one consumed, two remaining, prior families preserved',async()=>{
+   const r=await readObjectiveBudget(child,root);assert.equal(r.priorExecutions,1);assert.equal(r.remaining,2);assert.equal(r.priorRepairFamilies['PRODUCT_DEFECT:fixture'],1);
+   assert.equal((await readObjectiveBudget(child,root,2)).remaining,0);
+   await assert.rejects(readObjectiveBudget(child,root,3),/OBJECTIVE_CURRENT_EXECUTION_COUNT_OR_ROOT_INVALID/);
+   assert.equal(h(await readFile(prior.file)),prior.digest);
+  });
+  await t.test('reject unsigned drift, oversized amendment, mismatched parent and stale count',async()=>{
+   const mutate=async(fn:(p:BatchPlan)=>void,expected:RegExp)=>{const x=structuredClone(child);fn(x);freeze(x);await assert.rejects(readObjectiveBudget(x,root),expected);};
+   await mutate(x=>{delete x.objectiveBudget!.amendment;},/OBJECTIVE_FAMILY_OR_BUDGET_DRIFT/);
+   await mutate(x=>{x.objectiveBudget!.amendment!.newCeiling=4;x.objectiveBudget!.maxTotalExecutions=4;},/OBJECTIVE_BUDGET_AMENDMENT_INVALID/);
+   await mutate(x=>{x.objectiveBudget!.amendment!.familyId='f'.repeat(64);},/OBJECTIVE_BUDGET_AMENDMENT_INVALID/);
+   await mutate(x=>{x.objectiveBudget!.amendment!.parentFrozenDigest='f'.repeat(64);},/OBJECTIVE_AMENDMENT_PARENT_OR_LEDGER_DRIFT/);
+   await mutate(x=>{x.objectiveBudget!.amendment!.priorExecutions=2;},/OBJECTIVE_AMENDMENT_PARENT_OR_LEDGER_DRIFT/);
+   await mutate(x=>{x.objectiveBudget!.priorBatchIds=[];},/OBJECTIVE_BUDGET_AMENDMENT_INVALID/);
+   await mutate(x=>{x.continuation!.parentStateSha256='f'.repeat(64);x.objectiveBudget!.amendment!.parentStateSha256='f'.repeat(64);},/OBJECTIVE_CONTINUATION_PARENT_DIGEST_DRIFT/);
+   await mutate(x=>{x.maxExecutions=3;},/OBJECTIVE_CONTINUATION_EXCEEDS_REMAINING_ATTEMPTS/);
+   await mutate(x=>{x.objectiveBudget!.amendment!.successorBatchId='other-batch';},/OBJECTIVE_BUDGET_AMENDMENT_INVALID/);
+  });
+  await t.test('actual native dispatch approval remains mandatory, and historical approval is cryptographic',async()=>{
+   const {verifyBatchApproval}=await import('./batch-live.js');
+   const oldDir=process.env.GACM_BATCH_APPROVAL_DIR,oldKey=process.env.GACM_BATCH_APPROVER_PUBLIC_KEY;
+   process.env.GACM_BATCH_APPROVAL_DIR=approvals;process.env.GACM_BATCH_APPROVER_PUBLIC_KEY=key.publicKey.export({type:'spki',format:'pem'}).toString();
+   try{
+    assert.equal((await verifyBatchApproval(child,frozenDigest(child),start)).status,'HOLD');
+    await signed(child);assert.equal((await verifyBatchApproval(child,frozenDigest(child),start)).status,'PASS');
+    const changed=structuredClone(child);changed.objectiveBudget!.amendment!.priorExecutions=2;freeze(changed);
+    assert.equal((await verifyBatchApproval(changed,frozenDigest(changed),start)).status,'HOLD');
+    const r=await signed(parent);await writeFile(path.join(approvals,parent.batchId+'.json'),JSON.stringify({...r,signature:'invalid'}));
+    await assert.rejects(readObjectiveBudget(child,root),/OBJECTIVE_AMENDMENT_PARENT_APPROVAL_INVALID/);
+    await signed(parent);
+   }finally{
+    if(oldDir===undefined)delete process.env.GACM_BATCH_APPROVAL_DIR;else process.env.GACM_BATCH_APPROVAL_DIR=oldDir;
+    if(oldKey===undefined)delete process.env.GACM_BATCH_APPROVER_PUBLIC_KEY;else process.env.GACM_BATCH_APPROVER_PUBLIC_KEY=oldKey;
+   }
+  });
+  const second=await persist(child,1,{'PRODUCT_DEFECT:fixture':1});
+  const next=plan('amend-next');next.maxExecutions=1;next.tranches=next.tranches.slice(0,1);
+  next.objectiveBudget={...next.objectiveBudget!,maxTotalExecutions:3,priorBatchIds:[parent.batchId,child.batchId]};
+  next.continuation={schema:'GACM_CONTINUATION_V1',parentStatePath:second.file,parentStateSha256:second.digest};freeze(next);
+  await t.test('ordinary successor recognizes signed historical increase and cannot reuse it',async()=>{
+   const r=await readObjectiveBudget(next,root);assert.equal(r.priorExecutions,2);assert.equal(r.remaining,1);assert.equal(r.priorRepairFamilies['PRODUCT_DEFECT:fixture'],2);
+   assert.equal((await readObjectiveBudget(next,root,1)).remaining,0);
+   const repeat=structuredClone(next);repeat.objectiveBudget!.amendment={...child.objectiveBudget!.amendment!,successorBatchId:next.batchId,parentBatchId:child.batchId,parentFrozenDigest:frozenDigest(child),parentStateSha256:second.digest,priorExecutions:2};freeze(repeat);
+   await assert.rejects(readObjectiveBudget(repeat,root),/OBJECTIVE_AMENDMENT_PARENT_OR_LEDGER_DRIFT/);
+   const reverse=structuredClone(next);reverse.objectiveBudget!.priorBatchIds.reverse();freeze(reverse);
+   await assert.rejects(readObjectiveBudget(reverse,root),/OBJECTIVE_AMENDMENT_LINEAGE_DRIFT/);
+   const omitted=structuredClone(next);omitted.objectiveBudget!.priorBatchIds=[child.batchId];freeze(omitted);
+   await assert.rejects(readObjectiveBudget(omitted,root),/OBJECTIVE_PRIOR_EXECUTION_OMITTED/);
+  });
+  await t.test('three family failures remain a mandatory stop',async()=>{
+   await writeFile(second.file,JSON.stringify({...second.state,familyAttempts:{'PRODUCT_DEFECT:fixture':2}}));
+   next.continuation!.parentStateSha256=h(await readFile(second.file));freeze(next);
+   await assert.rejects(readObjectiveBudget(next,root),/OBJECTIVE_THREE_FAILURE_DIAGNOSIS_RESET_REQUIRED/);
+   await writeFile(second.file,JSON.stringify(second.state));
   });
  }finally{await rm(root,{recursive:true,force:true});}
 });
