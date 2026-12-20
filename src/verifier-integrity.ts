@@ -46,7 +46,7 @@ export type FrozenControlDeps={
  /** Runs the check in root (same executable/arguments resolution as the main verifier). */
  run:(c:IntegrityCheck,isolatedRoot:string)=>Promise<{code:number;stdout:string;stderr:string;termination?:string}>;
  /** The caller must execute this runner under a qualified OS write restriction. */
- protectedRun?:(c:IntegrityCheck,isolatedRoot:string)=>Promise<{code:number;stdout:string;stderr:string;termination?:string}>;
+ protectedRun?:(c:IntegrityCheck,isolatedRoot:string,dependencyMounts:readonly string[])=>Promise<{code:number;stdout:string;stderr:string;termination?:string}>;
  /** Candidate digest of root (batch-live snapshot). */
  digest:()=>Promise<string>;
  /** Baseline bytes of a repository path at startSha, or null when it did not exist there. */
@@ -125,12 +125,48 @@ export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonl
  const isolated=path.join(scratch,'workspace');
  let r:{code:number;stdout:string;stderr:string;termination?:string};
  let journal='';
- let dependencyBefore='';let dependencyChanged=false;let sourceDependencyPath:string|undefined;
- const lockFingerprint=async()=>{
-  const hash=createHash('sha256');for(const rel of ['package-lock.json','node_modules/.package-lock.json']){
-   try{const f=path.join(d.root,rel),st=await lstat(f);if(!st.isFile()||st.isSymbolicLink()||st.size>32*1024*1024)throw Error('DEPENDENCY_LOCK_UNSAFE');const b=await readFile(f);hash.update(rel+'\0present\0');hash.update(b);}
-   catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;hash.update(rel+'\0missing\0');}
-  }return hash.digest('hex');
+ let dependencyBefore='';let dependencyChanged=false;
+ let dependencyRoots:string[]=[];
+ let mounts:Array<{relative:string;source:string}>=[];
+ const samePath=(a:string,b:string)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
+ const absent=(e:unknown)=>(e as NodeJS.ErrnoException).code==='ENOENT';
+ // Preserve original Node resolution at every lockfile-bound package root.
+ // Only package directories in the Git-visible candidate are eligible; no ignored
+ // workspace contents are enumerated or copied, except the exact installed trees.
+ const dependencyTopology=async()=>{
+  const hash=createHash('sha256'),found:Array<{relative:string;source:string}>=[];
+  for(const directory of dependencyRoots){
+   const parent=path.join(d.root,directory),relative=directory?directory+'/node_modules':'node_modules';
+   const physicalRoot=await realpath(d.root);
+   if(!samePath(await realpath(parent),path.resolve(physicalRoot,directory)))throw Error('DEPENDENCY_PACKAGE_ROOT_UNSAFE');
+   const dependencyPath=path.join(d.root,relative);
+   let source:string|null=null;
+   try{
+    const st=await lstat(dependencyPath);
+    // A root junction was already supported. Nested package installs must be
+    // physical directories, not unqualified links into a different workspace.
+    if(directory&&st.isSymbolicLink())throw Error('DEPENDENCY_NESTED_LINK_UNSAFE');
+    source=await realpath(dependencyPath);
+    if(!(await lstat(source)).isDirectory())throw Error('DEPENDENCY_UNAVAILABLE');
+    if(d.protectedRun&&process.platform==='win32'){
+     const temp=await realpath(os.tmpdir()),rel=path.relative(temp,source);
+     if(rel===''||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel)))throw Error('DEPENDENCY_SOURCE_IN_WRITABLE_TEMP');
+    }
+    found.push({relative,source});
+   }catch(e){if(!absent(e))throw e;}
+   hash.update(JSON.stringify([relative,source])+'\n');
+   for(const rel of [directory?directory+'/package-lock.json':'package-lock.json',relative+'/.package-lock.json']){
+    try{
+     const f=path.join(d.root,rel),st=await lstat(f);
+     if(!st.isFile()||st.isSymbolicLink()||st.size>32*1024*1024)throw Error('DEPENDENCY_LOCK_UNSAFE');
+     const b=await readFile(f);hash.update(JSON.stringify([rel,'present',createHash('sha256').update(b).digest('hex')])+'\n');
+    }catch(e){if(!absent(e))throw e;
+     if(directory&&source&&rel===directory+'/package-lock.json')throw Error('DEPENDENCY_NESTED_LOCK_REQUIRED');
+     hash.update(JSON.stringify([rel,'missing'])+'\n');
+    }
+   }
+  }
+  return {fingerprint:hash.digest('hex'),mounts:found};
  };
  try{
   await new Promise<void>((resolve,reject)=>execFile('git',['clone','--local','--no-hardlinks','--no-checkout','--',path.resolve(d.root),isolated],
@@ -169,24 +205,31 @@ export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonl
     return {status:'NOT_RUNNABLE',reason:e.message};
    throw e;
   }
-  dependencyBefore=await lockFingerprint();
+  const packageRoots=new Set<string>(['']);
+  for(const name of paths){
+   if(name.split('/').some(part=>part==='node_modules'||part.toLowerCase()==='.git'))continue;
+   if(/(?:^|\/)package(?:-lock)?\.json$/.test(name))packageRoots.add(name.includes('/')?name.slice(0,name.lastIndexOf('/')):'');
+  }
+  dependencyRoots=[...packageRoots].sort();
+  // Limit the topology before any mount or expensive dependency snapshot.
+  if(dependencyRoots.length>256)return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_TOPOLOGY_LIMIT'};
+  try{const topology=await dependencyTopology();dependencyBefore=topology.fingerprint;mounts=topology.mounts;}
+  catch(e){return {status:'NOT_RUNNABLE',reason:(e as Error).message.startsWith('DEPENDENCY_')?(e as Error).message:'DEPENDENCY_UNAVAILABLE'};}
   if(d.protectedRun){
-   try{
-    sourceDependencyPath=await realpath(path.join(d.root,'node_modules'));
-    if(!(await lstat(sourceDependencyPath)).isDirectory())return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_UNAVAILABLE'};
-    // Windows grants sandboxed processes access to the global temp directory.
-    // A source tree inside it cannot be protected by this workspace sandbox.
-    if(process.platform==='win32'){
-     const temp=await realpath(os.tmpdir()),rel=path.relative(temp,sourceDependencyPath);
-     if(rel===''||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel)))return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_SOURCE_IN_WRITABLE_TEMP'};
-    }
-    await symlink(sourceDependencyPath,path.join(isolated,'node_modules'),process.platform==='win32'?'junction':'dir');
-   }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_UNAVAILABLE'};}
+   if(!mounts.some(m=>m.relative==='node_modules'))return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_UNAVAILABLE'};
+   for(const mount of mounts){
+    try{await symlink(mount.source,path.join(isolated,mount.relative),process.platform==='win32'?'junction':'dir');}
+    catch{return {status:'NOT_RUNNABLE',reason:'DEPENDENCY_UNAVAILABLE'};}
+   }
   }else{
-   const dependencyCache=d.dependencyCache??new DependencySnapshotCache();
-   try{await dependencyCache.copy(d.root,path.join(isolated,'node_modules'),d.dependencyTimeoutMs??Math.min((c.timeoutSeconds??60)*1000,30000));}
-   catch(e){return {status:'NOT_RUNNABLE',reason:e instanceof Error&&e.message==='DEPENDENCY_COPY_TIMEOUT'?'DEPENDENCY_COPY_TIMEOUT':'DEPENDENCY_UNAVAILABLE'};}
-   finally{if(!d.dependencyCache)await dependencyCache.close();}
+   const started=Date.now(),budget=d.dependencyTimeoutMs??Math.min((c.timeoutSeconds??60)*1000,30000);
+   for(const mount of mounts){
+    const rootMount=mount.relative==='node_modules';
+    const cache=(rootMount?d.dependencyCache:undefined)??new DependencySnapshotCache();
+    try{await cache.copy(path.dirname(path.join(d.root,mount.relative)),path.join(isolated,mount.relative),Math.max(0,budget-(Date.now()-started)));}
+    catch(e){return {status:'NOT_RUNNABLE',reason:e instanceof Error&&e.message==='DEPENDENCY_COPY_TIMEOUT'?'DEPENDENCY_COPY_TIMEOUT':'DEPENDENCY_UNAVAILABLE'};}
+    finally{if(!rootMount||!d.dependencyCache)await cache.close();}
+   }
   }
   const physical=await realpath(isolated);
   for(const {name} of baselines){
@@ -204,11 +247,15 @@ export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonl
   await writeFile(journal,JSON.stringify({schema:'GACM_ISOLATED_VERIFIER_JOURNAL_V1',root:d.root,
    candidateDigest:before,baselineSha:d.startSha,files:baselines.map(b=>b.name),candidateModified:false})+'\n',{flag:'wx'});
   for(const {name,bytes} of baselines)await writeFile(path.join(isolated,name),bytes);
-  r=await (d.protectedRun??d.run)(c,isolated).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:'SPAWN_ERROR'}));
-  dependencyChanged=dependencyBefore!==await lockFingerprint();
-  if(sourceDependencyPath){
-   const linked=await realpath(path.join(isolated,'node_modules')).catch(()=>'');
-   if((process.platform==='win32'?linked.toLowerCase():linked)!==(process.platform==='win32'?sourceDependencyPath.toLowerCase():sourceDependencyPath))dependencyChanged=true;
+  const dependencyMounts=mounts.map(m=>m.relative);
+  r=await (d.protectedRun?d.protectedRun(c,isolated,dependencyMounts):d.run(c,isolated)).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:'SPAWN_ERROR'}));
+  try{dependencyChanged=dependencyBefore!==(await dependencyTopology()).fingerprint;}
+  catch{dependencyChanged=true;}
+  if(d.protectedRun){
+   for(const mount of mounts){
+    const linked=await realpath(path.join(isolated,mount.relative)).catch(()=>'');
+    if(!samePath(linked,mount.source))dependencyChanged=true;
+   }
   }
  }finally{await rm(scratch,{recursive:true,force:true});}
  const after=await d.digest();
@@ -219,7 +266,7 @@ export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonl
  const receipt=path.join(d.proofDir,'verifier-control-'+d.trancheId+'-'+c.id+'-'+Date.now()+'.json');
  await writeFile(receipt,JSON.stringify({schema:'GACM_FROZEN_VERIFIER_CONTROL_V1',trancheId:d.trancheId,check:c,
   candidate:before,restored:true,isolated:true,baselineSha:d.startSha,frozenInputs:baselines.map(b=>b.name),journal,
-  code:r.code,termination:r.termination??null,stdout:r.stdout,stderr:r.stderr,dependencyChanged,status})+'\n',{flag:'wx'});
+  code:r.code,termination:r.termination??null,stdout:r.stdout,stderr:r.stderr,dependencyChanged,dependencyMounts:mounts.map(m=>m.relative),dependencyFingerprint:dependencyBefore,status})+'\n',{flag:'wx'});
  return {status,receipt,reason:status==='PASS'?'':status==='FAIL'?'ORIGINAL_VERIFIER_FAILS_ON_CANDIDATE':dependencyChanged?'DEPENDENCY_LOCK_OR_LINK_DRIFT':dependencyUnavailable?'DEPENDENCY_UNAVAILABLE':'FROZEN_CONTROL_NOT_RUNNABLE:'+(r.termination??'')};
 }
 
