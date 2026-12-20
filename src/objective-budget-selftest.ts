@@ -86,7 +86,7 @@ test('owner-signed amendment permits precisely one additional cumulative attempt
   await writeFile(path.join(keys,'owner-public.pem'),key.publicKey.export({type:'spki',format:'pem'}));
   const parent=plan('amend-parent');parent.objectiveBudget!.maxTotalExecutions=2;
   const prior=await persist(parent,1,{'PRODUCT_DEFECT:fixture':1});
-  const child=plan('amend-child');child.continuation={schema:'GACM_CONTINUATION_V1',parentStatePath:prior.file,parentStateSha256:prior.digest};
+  const child=plan('amend-child');child.continuation={schema:'GACM_HELD_BATCH_CONTINUATION_V1',parentStatePath:prior.file,parentStateSha256:prior.digest};
   child.objectiveBudget={...child.objectiveBudget!,maxTotalExecutions:3,priorBatchIds:[parent.batchId],amendment:{schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1',familyId:objectiveFamilyId(child),successorBatchId:child.batchId,parentBatchId:parent.batchId,parentFrozenDigest:frozenDigest(parent),parentStateSha256:prior.digest,previousCeiling:2,newCeiling:3,priorExecutions:1}};freeze(child);
   await t.test('exact parent, one consumed, two remaining, prior families preserved',async()=>{
    const r=await readObjectiveBudget(child,root);assert.equal(r.priorExecutions,1);assert.equal(r.remaining,2);assert.equal(r.priorRepairFamilies['PRODUCT_DEFECT:fixture'],1);
@@ -126,7 +126,7 @@ test('owner-signed amendment permits precisely one additional cumulative attempt
   const second=await persist(child,1,{'PRODUCT_DEFECT:fixture':1});
   const next=plan('amend-next');next.maxExecutions=1;next.tranches=next.tranches.slice(0,1);
   next.objectiveBudget={...next.objectiveBudget!,maxTotalExecutions:3,priorBatchIds:[parent.batchId,child.batchId]};
-  next.continuation={schema:'GACM_CONTINUATION_V1',parentStatePath:second.file,parentStateSha256:second.digest};freeze(next);
+  next.continuation={schema:'GACM_HELD_BATCH_CONTINUATION_V1',parentStatePath:second.file,parentStateSha256:second.digest};freeze(next);
   await t.test('ordinary successor recognizes signed historical increase and cannot reuse it',async()=>{
    const r=await readObjectiveBudget(next,root);assert.equal(r.priorExecutions,2);assert.equal(r.remaining,1);assert.equal(r.priorRepairFamilies['PRODUCT_DEFECT:fixture'],2);
    assert.equal((await readObjectiveBudget(next,root,1)).remaining,0);

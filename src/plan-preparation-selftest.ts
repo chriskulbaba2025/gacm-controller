@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash,generateKeyPairSync,sign} from 'node:crypto';
 import {spawnSync,execFileSync} from 'node:child_process';
 import {mkdir,mkdtemp,readFile,writeFile,readdir,rm,realpath} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {canonical,frozenDigest,type BatchPlan} from './batch-coordinator.js';
 import {objectiveFamilyId} from './objective-budget.js';
-import {stageNativePreparation,assertNativePreparation} from './plan-preparation.js';
+import {stageNativePreparation,assertNativePreparation,registeredPreparationManifest,manifestForPreparedFiles,READINESS_GATE_NAMES} from './plan-preparation.js';
 import {snapshot} from './batch-live.js';
 const h=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 test('native CLI stages deterministic reviewed artifacts without creating execution authority',async t=>{
@@ -120,6 +120,35 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    await assert.rejects(stageNativePreparation(input,path.join(dir,'replay'),authority),/PREPARATION_EXISTING_IDENTITY/);
    assert.deepEqual(await readdir(path.join(authority,'approvals')),[]);
    assert.deepEqual(await readdir(path.join(authority,'proof')),[]);
+  });
+  await t.test('signed held amendment stages, registers and passes exact native readiness; incompatible schema and drift fail closed',async()=>{
+   const {validateReadinessReceipt,HELD_CONTINUATION_SCHEMA}=await import('./operational-readiness.js');
+   const {readObjectiveBudget}=await import('./objective-budget.js');
+   const parent=structuredClone(p);parent.batchId='held-parent';parent.approval.authorityRecord=parent.batchId;parent.approval.frozenDigest=frozenDigest(parent);
+   const parentDir=path.join(authority,'proof','BATCH-'+parent.batchId),parentPath=path.join(parentDir,'state',parent.batchId+'.json');await mkdir(path.dirname(parentPath),{recursive:true});
+   const put=async(file:string,v:unknown)=>{await mkdir(path.dirname(file),{recursive:true});const bytes=JSON.stringify(v);await writeFile(file,bytes);return h(bytes);};
+   await put(path.join(authority,'plans',parent.batchId+'.json'),parent);await put(path.join(parentDir,'frozen-plan.json'),parent);
+   const now=new Date();const state={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:parent.batchId,frozenDigest:parent.approval.frozenDigest,phase:'HOLD',trancheIndex:0,attempts:{'PREP-ONE':1},familyAttempts:{'PRODUCT_DEFECT:fixture':1},executionCount:1,startedAt:now.toISOString(),reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:[],lastCandidate:null};
+   const parentStateSha256=await put(parentPath,state),key=generateKeyPairSync('ed25519');await mkdir(path.join(authority,'keys'));await writeFile(path.join(authority,'keys','owner-public.pem'),key.publicKey.export({type:'spki',format:'pem'}));
+   const approval={schema:'GACM_SIGNED_BATCH_APPROVAL_V1',status:'APPROVED',batchId:parent.batchId,authorityId:parent.approval.authorityRecord,approverId:parent.approval.approverId,frozenDigest:parent.approval.frozenDigest,expiresAt:new Date(+now+7200000).toISOString()};await put(path.join(authority,'approvals',parent.batchId+'.json'),{...approval,signature:sign(null,Buffer.from(canonical(approval)),key.privateKey).toString('base64')});
+   const wrapper=path.join(authority,'runtime','controller','scripts','run-signed-project.ps1');await mkdir(path.dirname(wrapper),{recursive:true});const wrapperBytes=await readFile(path.join(process.cwd(),'scripts','run-signed-project.ps1'));await writeFile(wrapper,wrapperBytes);
+   const child=structuredClone(p);child.batchId='held-child';child.approval.authorityRecord=child.batchId;child.continuation={schema:HELD_CONTINUATION_SCHEMA,parentStatePath:parentPath,parentStateSha256};child.objectiveBudget={...child.objectiveBudget!,maxTotalExecutions:3,priorBatchIds:[parent.batchId],amendment:{schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1',familyId:objectiveFamilyId(child),successorBatchId:child.batchId,parentBatchId:parent.batchId,parentFrozenDigest:parent.approval.frozenDigest,parentStateSha256,previousCeiling:2,newCeiling:3,priorExecutions:1}};
+   child.approval.frozenDigest=frozenDigest(child);await save('draft-plan.json',child);
+   const wrong=structuredClone(child);wrong.continuation!.schema='GACM_CONTINUATION_V1';wrong.approval.frozenDigest=frozenDigest(wrong);await save('draft-plan.json',wrong);await assert.rejects(stageNativePreparation(input,path.join(dir,'wrong-schema'),authority),/OBJECTIVE_BUDGET_AMENDMENT_INVALID/);await save('draft-plan.json',child);
+   const staged=path.join(dir,'held-staged'),result=await stageNativePreparation(input,staged,authority);assert.equal(result.status,'STAGED_NOT_REGISTERED');const prepared=JSON.parse(await readFile(path.join(staged,'plans',child.batchId+'.json'),'utf8')) as BatchPlan;
+   const ledger=await readObjectiveBudget(prepared,authority);assert.equal(ledger.priorExecutions,1);assert.equal(ledger.remaining,2);assert.equal(ledger.priorRepairFamilies['PRODUCT_DEFECT:fixture'],1);
+   const files=await Promise.all(result.files.map(async ref=>({path:ref.path,bytes:await readFile(path.join(staged,path.relative(authority,ref.path)))})));assert.throws(()=>manifestForPreparedFiles(prepared,files,authority),/PREPARATION_CONTINUATION_REGISTRATION_REQUIRED/);
+   const evidenceDir=path.join(authority,'contracts',child.batchId+'-readiness'),gates=READINESS_GATE_NAMES.map(name=>({name,status:'PASS',reason:'synthetic fixture only'}));const planDigest=prepared.approval.frozenDigest;
+   const add=(name:string,value:unknown)=>{const bytes=Buffer.from(JSON.stringify(value));files.push({path:path.join(evidenceDir,name),bytes});return h(bytes);};
+   const reviewResultSha256=add('review.json',{planDigest,reviewerRole:'INDEPENDENT_READ_ONLY_REVIEWER',scope:'DESIGN_READINESS_ONLY',noDevelopmentDispatch:true,verdict:'PASS',score:98,findings:[],hardGates:gates});const reviewReceiptSha256=add('review-receipt.json',{validation:'PASS',status:{code:0},model:prepared.model,effort:prepared.reasoningEffort,planDigest,reviewResultHash:reviewResultSha256,reviewScore:98,reviewVerdict:'PASS',developmentDispatched:false});const qualificationReceiptSha256=add('qualification.json',{status:'PASS',syntheticFixture:true});
+   const reg=await registeredPreparationManifest(prepared,files,authority);assert.equal(reg.manifestPath,path.join(authority,'contracts',child.batchId+'-CONTINUATION','REGISTERED-ARTIFACTS.json'));assert.equal(result.continuationManifest?.path,reg.manifestPath);assert.ok('parentState' in reg.manifest);assert.deepEqual(reg.manifest.parentState,{path:parentPath,sha256:parentStateSha256});assert.deepEqual(reg.manifest.retainedWrapper,{path:wrapper,sha256:h(wrapperBytes)});
+   for(const f of files){await mkdir(path.dirname(f.path),{recursive:true});await writeFile(f.path,f.bytes,{flag:'wx'});}
+   const artifactManifestSha256=await put(reg.manifestPath,reg.manifest);const receiptPath=path.join(authority,prepared.readinessProtocol!.receiptPath),receipt={schema:'GACM_DESIGN_READINESS_RECEIPT_V1',batchId:prepared.batchId,planDigest,policyDigest:prepared.readinessProtocol!.policyDigest,controllerSha:startSha,startSha,approvedBranch:prepared.approvedBranch,governanceCommit:prepared.governanceCommit,initialCandidateDigest:prepared.existingWorkspace!.initialCandidateDigest,workspaceBindingSha256:prepared.existingWorkspace!.bindingSha256,artifactManifestSha256,reviewResultSha256,reviewReceiptSha256,qualificationReceiptSha256,score:98,verdict:'PASS',hardGates:gates,createdAt:now.toISOString(),expiresAt:new Date(+now+3600000).toISOString(),issuer:'OWNER_TRUSTED_PREPARATION'};await put(receiptPath,receipt);
+   assert.ok(await validateReadinessReceipt(prepared,authority,new Date(),startSha,true));assert.equal(h(await readFile(parentPath)),parentStateSha256);assert.deepEqual(await readdir(path.join(authority,'approvals')),[parent.batchId+'.json']);assert.deepEqual(await readdir(path.join(authority,'proof')),['BATCH-'+parent.batchId]);
+   await writeFile(wrapper,'tampered');await assert.rejects(validateReadinessReceipt(prepared,authority,new Date(),startSha,true),/READINESS_ARTIFACT_HASH_DRIFT/);await writeFile(wrapper,wrapperBytes);
+   await put(parentPath,{...state,executionCount:0});await assert.rejects(registeredPreparationManifest(prepared,files,authority),/OBJECTIVE_CONTINUATION_PARENT_DIGEST_DRIFT/);await put(parentPath,state);
+   const wrongManifest={...reg.manifest,retainedWrapper:{path:path.join(authority,'contracts','foreign-wrapper.ps1'),sha256:h(wrapperBytes)}};await writeFile(wrongManifest.retainedWrapper.path,wrapperBytes);const wrongHash=await put(reg.manifestPath,wrongManifest);await put(receiptPath,{...receipt,artifactManifestSha256:wrongHash});await assert.rejects(validateReadinessReceipt(prepared,authority,new Date(),startSha,true),/READINESS_CONTINUATION_REGISTERED_IDENTITY_DRIFT/);
+   await put(reg.manifestPath,reg.manifest);await put(receiptPath,receipt);await rm(reg.manifestPath);await put(path.join(evidenceDir,'REGISTERED-ARTIFACTS.json'),reg.manifest);await assert.rejects(validateReadinessReceipt(prepared,authority,new Date(),startSha,true),/ENOENT/);await put(reg.manifestPath,reg.manifest);assert.ok(await validateReadinessReceipt(prepared,authority,new Date(),startSha,true));
   });
  }finally{await rm(temporary,{recursive:true,force:true});}
 });

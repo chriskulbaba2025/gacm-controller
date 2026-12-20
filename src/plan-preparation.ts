@@ -5,7 +5,7 @@
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {canonical,frozenDigest,assertPlan,type BatchPlan} from './batch-coordinator.js';
-import {assertExecutableLaunchChecklist,LAUNCH_PROBES,type ExecutableLaunchChecklist} from './operational-readiness.js';
+import {assertExecutableLaunchChecklist,LAUNCH_PROBES,registeredReadinessManifestPath,physicalReadinessPath,type ExecutableLaunchChecklist} from './operational-readiness.js';
 export const READINESS_GATE_NAMES=['exact source authority','immutable independent verifier','no privileged candidate regression','adequate real integration acceptance coverage','bounded safe recovery','feasible execution budget','unchanged authorizations','separate genuine native post-candidate qualification before activation'] as const;
 const h=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const json=(v:unknown)=>JSON.stringify(v,null,2)+'\n';
@@ -39,7 +39,7 @@ export function assertNativePreparation(plan:BatchPlan,policyBytes:string,review
  const policy=JSON.parse(policyBytes);if(policy.schema!==plan.readinessProtocol.schema)throw Error('PREPARATION_POLICY_SCHEMA_DRIFT');assertExecutableLaunchChecklist(policy.launchChecklist);
  if(canonical(JSON.parse(reviewSchemaBytes))!==canonical(buildReviewOutputSchema(plan)))throw Error('PREPARATION_REVIEW_SCHEMA_DRIFT');
 }
-export function manifestForPreparedFiles(plan:BatchPlan,files:ReadonlyArray<{path:string;bytes:Buffer|string}>,authorityRoot:string){
+function baseManifestForPreparedFiles(plan:BatchPlan,files:ReadonlyArray<{path:string;bytes:Buffer|string}>,authorityRoot:string){
  assertPlan(plan);
  if(!path.isAbsolute(authorityRoot))throw Error('PREPARATION_ROOT_NOT_ABSOLUTE');
  const root=path.resolve(authorityRoot),seen=new Set<string>(),refs:Array<{path:string;sha256:string}>=[];
@@ -55,11 +55,43 @@ export function manifestForPreparedFiles(plan:BatchPlan,files:ReadonlyArray<{pat
 }
 
 
+/** Legacy non-continuation registration callers cannot accidentally create a
+ * normal readiness manifest for a held successor. */
+export function manifestForPreparedFiles(plan:BatchPlan,files:ReadonlyArray<{path:string;bytes:Buffer|string}>,authorityRoot:string){
+ if(plan.continuation)throw Error('PREPARATION_CONTINUATION_REGISTRATION_REQUIRED');
+ return baseManifestForPreparedFiles(plan,files,authorityRoot);
+}
+/** Deterministically bind exact historical authority and the retained native
+ * launcher. Called both by unsigned staging and final reviewed registration.
+ * Never creates an approval, review result, or protected artifact. */
+export async function registeredPreparationManifest(plan:BatchPlan,files:ReadonlyArray<{path:string;bytes:Buffer|string}>,authorityRoot:string){
+ if(!path.isAbsolute(authorityRoot))throw Error("PREPARATION_ROOT_NOT_ABSOLUTE");
+ const root=path.resolve(authorityRoot),manifestPath=registeredReadinessManifestPath(plan,root);
+ const manifest=baseManifestForPreparedFiles(plan,files,root);
+ if(!plan.continuation)return {manifestPath,manifest};
+ const {readObjectiveBudget}=await import('./objective-budget.js');
+ const {readFile,lstat}=await import('node:fs/promises');
+ await readObjectiveBudget(plan,root);
+ const key=(v:string)=>process.platform==='win32'?path.resolve(v).toLowerCase():path.resolve(v);
+ const reference=async(f:string,expected?:string)=>{
+  if(!path.isAbsolute(f)||!key(f).startsWith(key(root)+path.sep)||key(await physicalReadinessPath(f))!==key(f))throw Error('PREPARATION_CONTINUATION_REFERENCE_DENIED');
+  const st=await lstat(f);if(!st.isFile()||st.isSymbolicLink())throw Error('PREPARATION_CONTINUATION_REFERENCE_DENIED');
+  const sha256=h(await readFile(f));if(expected!==undefined&&sha256!==expected)throw Error('PREPARATION_CONTINUATION_REFERENCE_DRIFT');
+  if(manifest.files.some(x=>key(x.path)===key(f)))throw Error('PREPARATION_CONTINUATION_REFERENCE_DUPLICATE');
+  return {path:path.resolve(f),sha256};
+ };
+ const c=plan.continuation;
+ const parentState=await reference(c.parentStatePath,c.parentStateSha256);
+ const parentStates=c.priorContinuation?[await reference(c.priorContinuation.statePath,c.priorContinuation.stateSha256)]:[];
+ if(parentStates.some(x=>key(x.path)===key(parentState.path)))throw Error('PREPARATION_CONTINUATION_REFERENCE_DUPLICATE');
+ const retainedWrapper=await reference(path.join(root,'runtime','controller','scripts','run-signed-project.ps1'));
+ return {manifestPath,manifest:{...manifest,parentState,...(parentStates.length?{parentStates}:{}),retainedWrapper,...(c.verifiedHandoff===undefined?{}:{verifiedHandoff:c.verifiedHandoff})}};
+}
+
 /** Stage strictly unsigned preparation artifacts for the existing protected registration
  * boundary. No authority, approval, readiness receipt, model, or runtime state is written. */
 export async function stageNativePreparation(inputDirectory:string,outputDirectory:string,authorityRoot:string){
  const {lstat,mkdtemp,mkdir,readFile,rename,rm,writeFile}=await import('node:fs/promises');
- const {physicalReadinessPath}=await import('./operational-readiness.js');
  const {assertObjectiveBudget}=await import('./objective-budget.js');
  const {assertLaunchVerifierIntegrity,assertSignedWorkspaceBaseline}=await import('./batch-live.js');
  const key=(v:string)=>process.platform==='win32'?path.resolve(v).toLowerCase():path.resolve(v);
@@ -113,7 +145,8 @@ export async function stageNativePreparation(inputDirectory:string,outputDirecto
    if(h(existing)!==h(bytes))throw Error('PREPARATION_REGISTERED_ARTIFACT_CONFLICT:'+rel);
   }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
  }
- const manifest=manifestForPreparedFiles(prepared.plan,[...files].map(([rel,bytes])=>({path:path.join(root,rel),bytes})),root);
+ const {manifestPath,manifest}=await registeredPreparationManifest(prepared.plan,[...files].map(([rel,bytes])=>({path:path.join(root,rel),bytes})),root);
+ await absent(manifestPath);
  const workspace=await exact(prepared.plan.existingWorkspace!.workspacePath,'directory');
  const temporary=await mkdtemp(path.join(parent,'.charter-prepared-'));
  try{
@@ -123,7 +156,7 @@ export async function stageNativePreparation(inputDirectory:string,outputDirecto
   const initial=await assertSignedWorkspaceBaseline(prepared.plan,{lastCandidate:null},workspace);
   await assertLaunchVerifierIntegrity(prepared.plan,path.join(temporary,'contracts'),workspace);
   await assertSignedWorkspaceBaseline(prepared.plan,{lastCandidate:null},workspace);
-  const receipt={schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1',status:'STAGED_NOT_REGISTERED',batchId:prepared.plan.batchId,project:prepared.plan.project,planDigest:prepared.planDigest,policyDigest:prepared.policyDigest,authorityRoot:root,files:manifest.files,verifierIntegrity:{status:'PASS',sourceSha:prepared.plan.startSha,candidateDigest:initial.digest},approvalCreated:false,readinessReceiptCreated:false,executionAuthorized:false,modelDispatched:false,providerCalls:0};
+  const receipt={schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1',status:'STAGED_NOT_REGISTERED',batchId:prepared.plan.batchId,project:prepared.plan.project,planDigest:prepared.planDigest,policyDigest:prepared.policyDigest,authorityRoot:root,files:manifest.files,...(prepared.plan.continuation?{continuationManifest:{path:manifestPath,...manifest}}:{}),verifierIntegrity:{status:'PASS',sourceSha:prepared.plan.startSha,candidateDigest:initial.digest},approvalCreated:false,readinessReceiptCreated:false,executionAuthorized:false,modelDispatched:false,providerCalls:0};
   await writeFile(path.join(temporary,'PREPARATION-RECEIPT.json'),json(receipt),{flag:'wx'});
   await absent(output);await rename(temporary,output);
   return receipt;

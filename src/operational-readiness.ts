@@ -65,6 +65,13 @@ const requiredReadinessGates = [
 ].sort();
 const digestPattern=/^[a-f0-9]{64}$/;
 type ArtifactReference={path:string;sha256:string};
+export const HELD_CONTINUATION_SCHEMA="GACM_HELD_BATCH_CONTINUATION_V1" as const;
+/** Single native manifest address for preparation, registration and admission. */
+export function registeredReadinessManifestPath(plan:ReadinessPlan,authorityRoot:string){
+ if(!plan.readinessProtocol||!/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId))throw Error("READINESS_PROTOCOL_REQUIRED");
+ if(plan.continuation&&plan.continuation.schema!==HELD_CONTINUATION_SCHEMA)throw Error("READINESS_CONTINUATION_IDENTITY_INVALID");
+ return plan.continuation?path.join(authorityRoot,"contracts",plan.batchId+"-CONTINUATION","REGISTERED-ARTIFACTS.json"):path.join(path.dirname(path.resolve(authorityRoot,plan.readinessProtocol.policyPath)),"REGISTERED-ARTIFACTS.json");
+}
 export const LAUNCH_PROBES=["baseline-execution","verifier-positive-control","verifier-negative-control","integration-inputs","preserved-evidence","recovery-contract"] as const;
 export type ExecutableLaunchChecklist={schema:"GACM_EXECUTABLE_LAUNCH_CHECKLIST_V1";verifier:ArtifactReference;timeoutSeconds:number;requiredProbes:string[]};
 export type RegisteredLaunchChecklist={checklist:ExecutableLaunchChecklist;readinessExpiresAt:string;artifactManifestSha256:string};
@@ -96,8 +103,7 @@ export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoo
  ![r.artifactManifestSha256,r.reviewResultSha256,r.reviewReceiptSha256,r.qualificationReceiptSha256].every(x=>typeof x==="string"&&digestPattern.test(x)))
  throw Error("READINESS_RECEIPT_INVALID");
  // A continuation shares policy bytes, never the original batch's manifest.
- if(plan.continuation&&plan.continuation.schema!=="GACM_HELD_BATCH_CONTINUATION_V1")throw Error("READINESS_CONTINUATION_IDENTITY_INVALID");
- const manifest=plan.continuation?path.join(root,"contracts",plan.batchId+"-CONTINUATION","REGISTERED-ARTIFACTS.json"):path.join(path.dirname(policy),"REGISTERED-ARTIFACTS.json");
+ const manifest=registeredReadinessManifestPath(plan,root);
  const manifestBytes=await exactPhysicalFile(manifest);
  if(sha256(manifestBytes)!==r.artifactManifestSha256)throw Error("READINESS_ARTIFACT_MANIFEST_DRIFT");
  const m=JSON.parse(manifestBytes.toString("utf8"));
@@ -132,6 +138,7 @@ export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoo
   const previous=plan.continuation.priorContinuation;if(previous&&get(previous.statePath).sha256!==previous.stateSha256)throw Error("READINESS_PARENT_STATE_DRIFT");
   if(plan.continuation.verifiedHandoff!==undefined&&stable(m.verifiedHandoff)!==stable(plan.continuation.verifiedHandoff))throw Error("READINESS_HANDOFF_DRIFT");
   if(!m.retainedWrapper)throw Error("READINESS_WRAPPER_MISSING");
+  if(plan.preparationProtocol==="GACM_CANONICAL_PREPARATION_V1"&&(!samePath(path.resolve(m.retainedWrapper.path),path.join(root,"runtime","controller","scripts","run-signed-project.ps1"))||!m.parentState||!samePath(path.resolve(m.parentState.path),path.resolve(plan.continuation.parentStatePath))||m.parentState.sha256!==plan.continuation.parentStateSha256))throw Error("READINESS_CONTINUATION_REGISTERED_IDENTITY_DRIFT");
  }
  const byHash=(h:string)=>{const matches=[...files.values()].filter(x=>x.sha256===h);if(matches.length!==1)throw Error("READINESS_REFERENCED_EVIDENCE_MISSING");return JSON.parse(matches[0].bytes.toString("utf8"));};
  const review=byHash(r.reviewResultSha256),reviewReceipt=byHash(r.reviewReceiptSha256),qualification=byHash(r.qualificationReceiptSha256);

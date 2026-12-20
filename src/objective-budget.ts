@@ -4,6 +4,7 @@ import {createHash,createPublicKey,verify} from 'node:crypto';
 import {readFile,readdir,lstat,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {normalizeProjectRemote,sameProjectRemote} from './project-authority-registry.js';
+import {HELD_CONTINUATION_SCHEMA} from './operational-readiness.js';
 import {assertBatchStateConsistency,canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
 /** One additional execution, explicitly frozen in the ordinary owner-signed successor.
  * No new signature scheme, refund, or alternate objective identity. */
@@ -20,7 +21,7 @@ export function assertObjectiveBudget(p:BatchPlan){
  if(b.amendment!==undefined){
   const a=b.amendment,digest=/^[a-f0-9]{64}$/;
   const keys=['schema','familyId','successorBatchId','parentBatchId','parentFrozenDigest','parentStateSha256','previousCeiling','newCeiling','priorExecutions'].sort();
-  if(!a||typeof a!=='object'||Array.isArray(a)||canonical(Object.keys(a).sort())!==canonical(keys)||a.schema!=='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'||a.familyId!==b.familyId||a.successorBatchId!==p.batchId||a.parentBatchId!==b.priorBatchIds.at(-1)||typeof a.parentBatchId!=='string'||!safe.test(a.parentBatchId)||typeof a.parentFrozenDigest!=='string'||!digest.test(a.parentFrozenDigest)||typeof a.parentStateSha256!=='string'||!digest.test(a.parentStateSha256)||!Number.isSafeInteger(a.previousCeiling)||a.previousCeiling<1||a.newCeiling!==a.previousCeiling+1||a.newCeiling!==b.maxTotalExecutions||!Number.isSafeInteger(a.priorExecutions)||a.priorExecutions<1||a.priorExecutions>a.previousCeiling||p.standingAuthority!==undefined||p.continuation?.schema!=='GACM_CONTINUATION_V1'||p.continuation.parentStateSha256!==a.parentStateSha256)
+  if(!a||typeof a!=='object'||Array.isArray(a)||canonical(Object.keys(a).sort())!==canonical(keys)||a.schema!=='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'||a.familyId!==b.familyId||a.successorBatchId!==p.batchId||a.parentBatchId!==b.priorBatchIds.at(-1)||typeof a.parentBatchId!=='string'||!safe.test(a.parentBatchId)||typeof a.parentFrozenDigest!=='string'||!digest.test(a.parentFrozenDigest)||typeof a.parentStateSha256!=='string'||!digest.test(a.parentStateSha256)||!Number.isSafeInteger(a.previousCeiling)||a.previousCeiling<1||a.newCeiling!==a.previousCeiling+1||a.newCeiling!==b.maxTotalExecutions||!Number.isSafeInteger(a.priorExecutions)||a.priorExecutions<1||a.priorExecutions>a.previousCeiling||p.standingAuthority!==undefined||p.continuation?.schema!==HELD_CONTINUATION_SCHEMA||p.continuation.parentStateSha256!==a.parentStateSha256)
    throw Error('OBJECTIVE_BUDGET_AMENDMENT_INVALID');
  }
  return b;
