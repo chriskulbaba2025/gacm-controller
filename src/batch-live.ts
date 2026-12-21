@@ -157,6 +157,16 @@ export async function verifyBatchApproval(p:BatchPlan,digest:string,batchStarted
  }catch{return {status:'HOLD' as const,authorityId:'',digest:''};}
 }
 type Check={baselineExpectation?:{status:'PASS'|'EXPECTED_PRODUCT_FAILURE';evidenceContains?:string};reviewedInputs?:ReviewedInputManifest;externalInputs?:ExternalInput[];expectedFailureSha256?:string;id:string;executable:'npm'|'node'|'python';args:string[];timeoutSeconds:number;inputFiles?:string[]};
+/** Check the native control actually collected for this frozen check.
+ * Launch evidence and preparation receipts have no candidate acceptance role. */
+export function assertFrozenQualification(value:unknown,trancheId:string,check:Check,sourceSha:string,candidate:string){
+ const r=value as Record<string,unknown>|null;
+ if(!r||r.schema!=='GACM_FROZEN_VERIFIER_CONTROL_V1'||r.trancheId!==trancheId||
+    r.baselineSha!==sourceSha||r.candidate!==candidate||canonical(r.check)!==canonical(check)||
+    r.status!=='PASS'||r.code!==0||r.termination!==null||r.restored!==true||
+    r.isolated!==true||r.dependencyChanged!==false)
+  throw Error('FROZEN_QUALIFICATION_EVIDENCE_INVALID:'+check.id);
+}
 type CheckContract={schema:'GACM_BATCH_VERIFIER_V1';checks:Check[]};
 export type AuthorityHandoff={sourcePath:string;repository:string;commit:string;source:string;digest:string;excerpt:string};
 export async function readCanonicalAuthority(sourcePath:string):Promise<AuthorityHandoff>{
@@ -866,6 +876,7 @@ export class LiveAdapters implements BatchAdapters{
   }
   const classification=classifyVerifierFailure({exitCode:record.termination?null:record.code,termination:record.termination??undefined,candidateBefore:before.digest,candidateAfter:(await snapshot(this.worktree,this.plan.startSha)).digest,receipt:{checkId:c.id,candidate:before.digest,after:before.digest,code:record.code,termination:record.termination,stdout:record.stdout,stderr:record.stderr},controls:{verifierIdentity:eq(record.check,c),contractIdentity:sha(canonical(await this.contract(t)))===t.verificationContractDigest,authorityCurrent:admitted.authorityCurrent&&current.authorityCurrent,actionAuthorized:admitted.actionAuthorized&&current.actionAuthorized,budgetAvailable:this.remainingBatchMs()>0,dependencyAvailable:!record.termination,receiptIntegrity:record.schema==='GACM_FROZEN_VERIFIER_CONTROL_V1'&&record.restored===true&&record.isolated===true&&record.candidate===before.digest}});
   if(result.status==='FAIL'&&classification!=='PRODUCT_DEFECT')throw Error('ISOLATED_CHECK_NON_PRODUCT_FAILURE:'+c.id+':'+classification+':'+result.receipt);
+  if(result.status==='PASS')assertFrozenQualification(record,t.id,c,this.plan.startSha,before.digest);
   const expected=c.baselineExpectation;
   if(baseline){
    if(!expected||!['PASS','EXPECTED_PRODUCT_FAILURE'].includes(expected.status))throw Error('FROZEN_BASELINE_EXPECTATION_REQUIRED:'+c.id);

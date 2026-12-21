@@ -21,7 +21,7 @@ async function fixture(continuation=false){
  const p:ReadinessPlan={schema:"GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1",batchId:id,project:"fixture",repository:"https://github.com/example/fixture.git",startSha:"a".repeat(40),approvedBranch:"main",originalObjective:"frozen fixture objective",requiredCriteria:["T1","T2"],model:"gpt-5.6-luna",reasoningEffort:"medium",maxExecutions:2,maxDurationSeconds:60,maxProviderSpendUsd:0,permitsProductionMutation:false,permitsPushMergeDeployPublish:false,permitsSubagents:false,tranches,approval:{authorityRecord:"fixture-owner",approverId:"owner",frozenDigest:""},readinessProtocol:{schema:"GACM_DESIGN_READINESS_PROTOCOL_V1",policyDigest,receiptPath:"plans/"+id+".readiness.json",policyPath:policyRel,minimumIndependentScore:97}};
  let parentState:any,retainedWrapper:any;
  if(continuation){
-  const parentRel="proof/BATCH-parent/state/parent.json",h=await put(parentRel,{phase:"HOLD"},false);parentState={path:path.join(root,parentRel),sha256:h};
+  const parentRel="proof/BATCH-parent/state/parent.json",h=await put(parentRel,{phase:"HOLD",accepted:[{trancheId:"accepted",changeDigest:"e".repeat(64)}]},false);parentState={path:path.join(root,parentRel),sha256:h};
   const wrapperRel="contracts/shared/wrapper.json",wh=await put(wrapperRel,{fixture:true},false);retainedWrapper={path:path.join(root,wrapperRel),sha256:wh};
   p.continuation={schema:"GACM_HELD_BATCH_CONTINUATION_V1",parentStatePath:parentState.path,parentStateSha256:h};
  }
@@ -63,4 +63,64 @@ test('continuation receipt that expires before resume is rejected',async()=>{
 });
 test('continuation accepts a refreshed valid readiness receipt',async()=>{
  const f=await fixture(true);try{const resume=new Date(Date.parse(f.receipt.expiresAt)+1000);const refreshed={...f.receipt,createdAt:new Date(resume.getTime()-1000).toISOString(),expiresAt:new Date(resume.getTime()+60000).toISOString()};await f.put(f.receiptRel,refreshed,false);await validateReadinessReceipt(f.p,f.root,resume);}finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('historical status-only records retain their reviewed path and prior checkpoints',async()=>{
+ for(const continuation of [false,true]){
+  const f=await fixture(continuation);
+  try{
+   const parent=f.manifest.parentState;
+   assert.equal(f.p.preparationProtocol,undefined);
+   assert.equal(f.p.existingWorkspace,undefined);
+   await validateReadinessReceipt(f.p,f.root,f.now,f.p.startSha);
+   await assert.rejects(validateReadinessReceipt(f.p,f.root,f.now,f.p.startSha,true),/EXECUTABLE_LAUNCH_CHECKLIST_REQUIRED/);
+   for(const value of [{status:'HOLD'},{status:'PASS',schema:'GACM_FROZEN_VERIFIER_CONTROL_V1'}]){
+    const digest=await f.put('contracts/qualification.json',value,false);
+    f.manifest.files.find(x=>x.path===path.join(f.root,'contracts/qualification.json'))!.sha256=digest;
+    const manifest=await f.put(f.manifestRel,f.manifest,false);
+    await f.put(f.receiptRel,{...f.receipt,qualificationReceiptSha256:digest,artifactManifestSha256:manifest},false);
+    await assert.rejects(validateReadinessReceipt(f.p,f.root,f.now),/READINESS_INDEPENDENT_EVIDENCE_INVALID/);
+   }
+   if(continuation)assert.equal(sha(await readFile(parent.path)),parent.sha256);
+  }finally{await rm(f.root,{recursive:true,force:true});}
+ }
+});
+
+test('the independent native control belongs to the exact check and candidate',async()=>{
+ const {assertFrozenQualification}=await import('./batch-live.js');
+ const check={id:'verify',executable:'node' as const,args:['check.mjs'],timeoutSeconds:60};
+ const source='a'.repeat(40),candidate='b'.repeat(64);
+ const control={schema:'GACM_FROZEN_VERIFIER_CONTROL_V1',trancheId:'T1',check,baselineSha:source,candidate,
+  status:'PASS',code:0,termination:null,restored:true,isolated:true,dependencyChanged:false};
+ const verify=(x:unknown)=>assertFrozenQualification(x,'T1',check,source,candidate);
+ verify(control);
+ for(const patch of [{schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1'},{schema:'GACM_EXECUTABLE_LAUNCH_RECEIPT_V1'},
+  {status:'HOLD'},{trancheId:'T2'},{check:{...check,args:[]}},{candidate:'c'.repeat(64)},
+  {baselineSha:'f'.repeat(40)},{code:1},{termination:'TIMEOUT'},{restored:false},{isolated:false},{dependencyChanged:true}])
+  assert.throws(()=>verify({...control,...patch}),/FROZEN_QUALIFICATION_EVIDENCE_INVALID/);
+});
+
+test('terminal acceptance needs current independent evidence for every frozen criterion',async()=>{
+ const {terminalReliabilityAcceptance:accept}=await import('./batch-coordinator.js');
+ const f=await fixture();
+ try{
+  const p={...f.p,preparationProtocol:'GACM_CANONICAL_PREPARATION_V1'} as import('./batch-coordinator.js').BatchPlan;
+  const t=p.tranches.at(-1)!,candidate={workspaceId:'fixture',sourceSha:p.startSha,changeDigest:'e'.repeat(64),changedPaths:['src/test']};
+  const v:import('./batch-coordinator.js').VerificationReceipt={
+   issuerRole:'INDEPENDENT_VERIFIER',status:'PASS',authorityCurrent:true,receiptValid:true,runId:'run-2',
+   changeDigest:candidate.changeDigest,receiptCandidateDigest:candidate.changeDigest,contractDigest:t.verificationContractDigest,
+   receiptObjectiveId:p.originalObjective,objectiveId:p.originalObjective,evidenceRefs:['synthetic-control'],criteria:{T2:'PASS'}};
+  const prior={T1:'PASS'};
+  assert.equal(accept(p,t,v,candidate,prior),true);
+  assert.equal(accept(p,t,v,candidate,{}),false);
+  assert.equal(accept(p,t,v,candidate,{T1:'FAIL'}),false);
+  assert.equal(accept(p,t,v,candidate,{...prior,T2:'FAIL'}),false);
+  assert.equal(accept(p,t,v,{...candidate,sourceSha:'f'.repeat(40)},prior),false);
+  for(const patch of [{status:'HOLD' as const},{receiptValid:false},{authorityCurrent:false},{evidenceRefs:[]},{evidenceRefs:['']},
+   {issuerRole:'BUILDER'},{receiptObjectiveId:'old'},{receiptCandidateDigest:'c'.repeat(64)},
+   {changeDigest:'a'.repeat(64)},{contractDigest:'b'.repeat(64)},{criteria:{T2:'FAIL'}}])
+   assert.equal(accept(p,t,{...v,...patch},candidate,prior),false);
+  await assert.rejects(access(path.join(f.root,'approvals')));
+  await assert.rejects(access(path.join(f.root,'proof')));
+ }finally{await rm(f.root,{recursive:true,force:true});}
 });

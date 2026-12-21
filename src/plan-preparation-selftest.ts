@@ -67,6 +67,64 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    for(const child of ['plans','approvals','proof','contracts','recipes'])assert.deepEqual(await readdir(path.join(authority,child)),[]);
    await assert.rejects(stageNativePreparation(input,output,authority),/PREPARATION_EXISTING_IDENTITY/);
   });
+  await t.test('unsigned native receipt admits only the synthetic design and leaves activation absent',async()=>{
+   const {validateReadinessReceipt}=await import('./operational-readiness.js');
+   const root=path.join(dir,'fixture-root'),out=path.join(dir,'fixture-staged');
+   for(const sub of ['plans','approvals','proof','contracts','recipes'])await mkdir(path.join(root,sub),{recursive:true});
+   const prep=await stageNativePreparation(input,out,root);
+   const files:Array<{path:string;bytes:Buffer}>=await Promise.all(prep.files.map(async f=>({path:f.path,bytes:await readFile(path.join(out,path.relative(root,f.path)))})));
+   const plan=JSON.parse(await readFile(path.join(out,'plans',p.batchId+'.json'),'utf8')) as BatchPlan;
+   const protocol=plan.readinessProtocol!,folder=path.dirname(path.resolve(root,protocol.policyPath)),planDigest=plan.approval.frozenDigest;
+   const add=(name:string,bytes:Buffer)=>{files.push({path:path.join(folder,name),bytes});return h(bytes);};
+   const hardGates=READINESS_GATE_NAMES.map(name=>({name,status:'PASS',reason:'synthetic fixture only'}));
+   const reviewResultSha256=add('review.json',Buffer.from(JSON.stringify({planDigest,reviewerRole:'INDEPENDENT_READ_ONLY_REVIEWER',
+    scope:'DESIGN_READINESS_ONLY',noDevelopmentDispatch:true,verdict:'PASS',score:98,findings:[],hardGates})));
+   const reviewReceiptSha256=add('review-receipt.json',Buffer.from(JSON.stringify({validation:'PASS',status:{code:0},planDigest,
+    model:plan.model,effort:plan.reasoningEffort,reviewResultHash:reviewResultSha256,reviewScore:98,reviewVerdict:'PASS',developmentDispatched:false})));
+   const qualificationReceiptSha256=add('PREPARATION-RECEIPT.json',await readFile(path.join(out,'PREPARATION-RECEIPT.json')));
+   const registered=await registeredPreparationManifest(plan,files,root);
+   for(const f of files){await mkdir(path.dirname(f.path),{recursive:true});await writeFile(f.path,f.bytes,{flag:'wx'});}
+   const bytes=Buffer.from(JSON.stringify(registered.manifest)),now=new Date();
+   await writeFile(registered.manifestPath,bytes,{flag:'wx'});
+   await writeFile(path.join(root,protocol.receiptPath),JSON.stringify({
+    schema:'GACM_DESIGN_READINESS_RECEIPT_V1',batchId:plan.batchId,planDigest,policyDigest:protocol.policyDigest,controllerSha:startSha,
+    startSha,approvedBranch:plan.approvedBranch,governanceCommit:plan.governanceCommit,initialCandidateDigest,
+    workspaceBindingSha256:plan.existingWorkspace!.bindingSha256,artifactManifestSha256:h(bytes),reviewResultSha256,reviewReceiptSha256,
+    qualificationReceiptSha256,score:98,verdict:'PASS',hardGates,createdAt:now.toISOString(),
+    expiresAt:new Date(+now+3600000).toISOString(),issuer:'OWNER_TRUSTED_PREPARATION'}),{flag:'wx'});
+   const result=await validateReadinessReceipt(plan,root,now,startSha,true);
+   assert.equal(result?.artifactManifestSha256,h(bytes));
+   // Change the inner evidence and refresh the outer hashes, so rejection
+   // proves that the controller checked meaning as well as file integrity.
+   const q=prep,v=q.verifierIntegrity,staged=q.files;
+   const invalid:unknown[]=[
+    {status:'PASS'},{status:'PASS',schema:'GACM_FROZEN_VERIFIER_CONTROL_V1'},
+    {...q,status:'PASS'},{...q,planDigest:'d'.repeat(64)},{...q,project:'different'},
+    {...q,policyDigest:'a'.repeat(64)},{...q,authorityRoot:path.dirname(root)},
+    {...q,verifierIntegrity:{...v,sourceSha:'f'.repeat(40)}},
+    {...q,verifierIntegrity:{...v,candidateDigest:'e'.repeat(64)}},
+    {...q,verifierIntegrity:{...v,status:'HOLD'}},{...q,files:staged.slice(1)},
+    {...q,files:[staged[0],...staged.slice(0,-1)]},
+    {...q,files:staged.map((f,i)=>i===3?{...f,sha256:'0'.repeat(64)}:f)},
+    {...q,executionAuthorized:true},{...q,approvalCreated:true},{...q,modelDispatched:true},
+    {...q,readinessReceiptCreated:true},{...q,providerCalls:1},{...q,release:true},
+    {...q,continuationManifest:{path:'unrelated'}}
+   ];
+   const file=path.join(folder,'PREPARATION-RECEIPT.json'),outer=path.join(root,protocol.receiptPath);
+   const receipt=JSON.parse(await readFile(outer,'utf8'));
+   for(const value of invalid){
+    const content=Buffer.from(JSON.stringify(value)),hash=h(content);
+    await writeFile(file,content);
+    registered.manifest.files.find(f=>f.path===file)!.sha256=hash;
+    const updated=Buffer.from(JSON.stringify(registered.manifest));
+    await writeFile(registered.manifestPath,updated);
+    await writeFile(outer,JSON.stringify({...receipt,qualificationReceiptSha256:hash,artifactManifestSha256:h(updated)}));
+    await assert.rejects(validateReadinessReceipt(plan,root,now,startSha,true),/READINESS_PREPARATION_EVIDENCE_INVALID/);
+   }
+   assert.deepEqual(await readdir(path.join(root,'approvals')),[]);
+   assert.deepEqual(await readdir(path.join(root,'proof')),[]);
+   assert.equal((await snapshot(workspace,startSha)).digest,initialCandidateDigest);
+  });
   // Negative controls exercise the same public prepare CLI and a genuine Git candidate.
   // Refreeze the changed contract so structural digest validation alone cannot catch it.
   const refuse=async(name:string,changed:typeof contract,reason:RegExp,workChange?:()=>Promise<void>,restore?:()=>Promise<void>,acceptChangedCandidate=false)=>{
@@ -155,7 +213,9 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    const files=await Promise.all(result.files.map(async ref=>({path:ref.path,bytes:await readFile(path.join(staged,path.relative(authority,ref.path)))})));assert.throws(()=>manifestForPreparedFiles(prepared,files,authority),/PREPARATION_CONTINUATION_REGISTRATION_REQUIRED/);
    const evidenceDir=path.join(authority,'contracts',child.batchId+'-readiness'),gates=READINESS_GATE_NAMES.map(name=>({name,status:'PASS',reason:'synthetic fixture only'}));const planDigest=prepared.approval.frozenDigest;
    const add=(name:string,value:unknown)=>{const bytes=Buffer.from(JSON.stringify(value));files.push({path:path.join(evidenceDir,name),bytes});return h(bytes);};
-   const reviewResultSha256=add('review.json',{planDigest,reviewerRole:'INDEPENDENT_READ_ONLY_REVIEWER',scope:'DESIGN_READINESS_ONLY',noDevelopmentDispatch:true,verdict:'PASS',score:98,findings:[],hardGates:gates});const reviewReceiptSha256=add('review-receipt.json',{validation:'PASS',status:{code:0},model:prepared.model,effort:prepared.reasoningEffort,planDigest,reviewResultHash:reviewResultSha256,reviewScore:98,reviewVerdict:'PASS',developmentDispatched:false});const qualificationReceiptSha256=add('qualification.json',{status:'PASS',syntheticFixture:true});
+   const reviewResultSha256=add('review.json',{planDigest,reviewerRole:'INDEPENDENT_READ_ONLY_REVIEWER',scope:'DESIGN_READINESS_ONLY',noDevelopmentDispatch:true,verdict:'PASS',score:98,findings:[],hardGates:gates});const reviewReceiptSha256=add('review-receipt.json',{validation:'PASS',status:{code:0},model:prepared.model,effort:prepared.reasoningEffort,planDigest,reviewResultHash:reviewResultSha256,reviewScore:98,reviewVerdict:'PASS',developmentDispatched:false});const stageBytes=await readFile(path.join(staged,'PREPARATION-RECEIPT.json'));
+   files.push({path:path.join(evidenceDir,'PREPARATION-RECEIPT.json'),bytes:stageBytes});
+   const qualificationReceiptSha256=h(stageBytes);
    const reg=await registeredPreparationManifest(prepared,files,authority);assert.equal(reg.manifestPath,path.join(authority,'contracts',child.batchId+'-CONTINUATION','REGISTERED-ARTIFACTS.json'));assert.equal(result.continuationManifest?.path,reg.manifestPath);assert.ok('parentState' in reg.manifest);assert.deepEqual(reg.manifest.parentState,{path:parentPath,sha256:parentStateSha256});assert.deepEqual(reg.manifest.retainedWrapper,{path:wrapper,sha256:h(wrapperBytes)});
    for(const f of files){await mkdir(path.dirname(f.path),{recursive:true});await writeFile(f.path,f.bytes,{flag:'wx'});}
    const artifactManifestSha256=await put(reg.manifestPath,reg.manifest);const receiptPath=path.join(authority,prepared.readinessProtocol!.receiptPath),receipt={schema:'GACM_DESIGN_READINESS_RECEIPT_V1',batchId:prepared.batchId,planDigest,policyDigest:prepared.readinessProtocol!.policyDigest,controllerSha:startSha,startSha,approvedBranch:prepared.approvedBranch,governanceCommit:prepared.governanceCommit,initialCandidateDigest:prepared.existingWorkspace!.initialCandidateDigest,workspaceBindingSha256:prepared.existingWorkspace!.bindingSha256,artifactManifestSha256,reviewResultSha256,reviewReceiptSha256,qualificationReceiptSha256,score:98,verdict:'PASS',hardGates:gates,createdAt:now.toISOString(),expiresAt:new Date(+now+3600000).toISOString(),issuer:'OWNER_TRUSTED_PREPARATION'};await put(receiptPath,receipt);

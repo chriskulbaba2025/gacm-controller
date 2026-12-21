@@ -147,8 +147,52 @@ export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoo
  !Array.isArray(review.findings)||review.findings.some((x:any)=>x.severity==="CRITICAL"||x.severity==="HIGH")||
  reviewReceipt.validation!=="PASS"||reviewReceipt.status?.code!==0||reviewReceipt.planDigest!==r.planDigest||
  reviewReceipt.model!==plan.model||reviewReceipt.effort!==plan.reasoningEffort||reviewReceipt.reviewResultHash!==r.reviewResultSha256||
- reviewReceipt.reviewScore!==r.score||reviewReceipt.reviewVerdict!=="PASS"||reviewReceipt.developmentDispatched!==false||qualification.status!=="PASS")
+ reviewReceipt.reviewScore!==r.score||reviewReceipt.reviewVerdict!=="PASS"||reviewReceipt.developmentDispatched!==false)
  throw Error("READINESS_INDEPENDENT_EVIDENCE_INVALID");
+ // Select the evidence contract from the frozen plan, never from the
+ // supplied evidence. A malformed canonical receipt cannot fall back.
+ if(plan.preparationProtocol===undefined){
+  // Historical plans predate native staging. Retain their existing reviewed,
+  // hash-bound design check and the original executable checks below.
+  if(qualification?.status!=="PASS"||['GACM_FROZEN_VERIFIER_CONTROL_V1','GACM_EXECUTABLE_LAUNCH_RECEIPT_V1',
+     'GACM_UNSIGNED_PREPARATION_STAGE_V1'].includes(qualification?.schema))
+   throw Error("READINESS_INDEPENDENT_EVIDENCE_INVALID");
+ }else if(plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
+  // The registered qualification input is the unsigned preparation receipt,
+  // never a free-standing PASS flag or a result from a later candidate.
+  const workspace=plan.existingWorkspace;
+  if(!workspace||!digestPattern.test(workspace.initialCandidateDigest)||!digestPattern.test(workspace.bindingSha256))
+   throw Error("READINESS_PREPARATION_WORKSPACE_REQUIRED");
+  assertExecutableLaunchChecklist(rule.launchChecklist);
+  const verifier=rule.launchChecklist.verifier;
+  if(!under(path.join(root,'contracts'),path.resolve(verifier.path))||get(verifier.path).sha256!==verifier.sha256)
+   throw Error("LAUNCH_VERIFIER_NOT_REGISTERED");
+  const preparedPaths=[registeredPlan,policy,path.join(path.dirname(policy),'review-schema.json'),verifier.path];
+  for(const t of plan.tranches)for(const folder of ['contracts','recipes'])
+   preparedPaths.push(path.join(root,folder,t.id+'.json'));
+  const prepared=preparedPaths.map(f=>({path:f,sha256:get(f).sha256}));
+  // Only registered files count. Parent states and retained wrappers belong
+  // to the separate continuation binding, never to the prepared file set.
+  const listed=new Set<string>(m.files.map((f:ArtifactReference)=>comparable(f.path)));
+  if(new Set(preparedPaths.map(comparable)).size!==prepared.length||
+     prepared.some(f=>!listed.has(comparable(f.path)))||
+     !m.files.some((f:ArtifactReference)=>f.sha256===r.qualificationReceiptSha256))
+   throw Error("READINESS_PREPARATION_FILES_INVALID");
+  const expected={
+   schema:'GACM_UNSIGNED_PREPARATION_STAGE_V1',status:'STAGED_NOT_REGISTERED',
+   batchId:plan.batchId,project:plan.project,planDigest:plan.approval.frozenDigest,
+   policyDigest:protocol.policyDigest,authorityRoot:root,files:prepared,
+   ...(plan.continuation?{continuationManifest:{
+    path:manifest,schema:m.schema,batchId:m.batchId,planDigest:m.planDigest,files:prepared,
+    parentState:m.parentState,retainedWrapper:m.retainedWrapper,
+    ...(m.parentStates!==undefined?{parentStates:m.parentStates}:{}),
+    ...(m.verifiedHandoff!==undefined?{verifiedHandoff:m.verifiedHandoff}:{})
+   }}:{}),
+   verifierIntegrity:{status:'PASS',sourceSha:plan.startSha,candidateDigest:workspace.initialCandidateDigest},
+   approvalCreated:false,readinessReceiptCreated:false,executionAuthorized:false,modelDispatched:false,providerCalls:0
+  };
+  if(stable(qualification)!==stable(expected))throw Error("READINESS_PREPARATION_EVIDENCE_INVALID");
+ }else throw Error("READINESS_PREPARATION_PROTOCOL_INVALID");
  if(!requireExecutable)return undefined;
  const checklist=rule.launchChecklist;assertExecutableLaunchChecklist(checklist);
  if(!under(path.join(root,"contracts"),path.resolve(checklist.verifier.path))||get(checklist.verifier.path).sha256!==checklist.verifier.sha256)throw Error("LAUNCH_VERIFIER_NOT_REGISTERED");

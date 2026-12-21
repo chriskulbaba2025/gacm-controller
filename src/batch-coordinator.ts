@@ -104,14 +104,25 @@ function verifierRecoveryAllowed(tranche:FrozenTranche,result:VerificationReceip
 function persistedVerificationInterruption(state:BatchState):boolean {
   return state.reason?.startsWith('VERIFICATION_INTERRUPTED:')===true;
 }
-function terminalReliabilityAcceptance(plan:BatchPlan,tranche:FrozenTranche,result:VerificationReceipt,candidate:Candidate,priorCriteria:Record<string,string>):boolean {
+export function terminalReliabilityAcceptance(plan:BatchPlan,tranche:FrozenTranche,result:VerificationReceipt,candidate:Candidate,priorCriteria:Record<string,string>):boolean {
  if(tranche.id!==plan.tranches[plan.tranches.length-1]?.id)return true;
+ if(plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'&&
+    (!plan.requiredCriteria?.length||!plan.originalObjective?.trim()||result.status!=='PASS'||
+     result.contractDigest!==tranche.verificationContractDigest||candidate.sourceSha!==plan.startSha||
+     result.changeDigest!==candidate.changeDigest||!result.evidenceRefs?.length))return false;
  // Previously signed plans without an explicit objective/criteria keep their original signed-check contract.
  if(plan.originalObjective===undefined&&plan.requiredCriteria===undefined)return true;
  if(typeof plan.originalObjective!=="string"||!plan.originalObjective.trim()||
  result.objectiveId!==plan.originalObjective||result.receiptObjectiveId!==plan.originalObjective||
  result.receiptCandidateDigest!==candidate.changeDigest||result.issuerRole!=="INDEPENDENT_VERIFIER"||!result.authorityCurrent||!result.receiptValid)return false;
  if(plan.requiredCriteria===undefined)return true; // historical signed objective; every tranche already independently checked
+ // Canonical checks have unique owners. A current receipt may not
+ // overwrite a failed revalidation with a second verdict.
+ if(plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
+  if(result.receiptValid!==true||result.authorityCurrent!==true||!result.criteria||
+     result.criteria[tranche.id]!=='PASS'||!result.evidenceRefs.every(x=>typeof x==='string'&&x.trim()))return false;
+  if(plan.requiredCriteria.some(k=>Object.hasOwn(priorCriteria,k)&&Object.hasOwn(result.criteria!,k)))return false;
+ }
  const criteria={...priorCriteria,...result.criteria};
  return plan.requiredCriteria.length>0&&plan.requiredCriteria.every(id=>Object.hasOwn(criteria,id)&&criteria[id]==="PASS");
 }
