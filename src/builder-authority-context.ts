@@ -33,6 +33,11 @@ async function readDoc(api:ReadApi,repository:string,commit:string,path:string):
  if(!text.trim()||text.includes('\0'))throw Error('BUILDER_AUTHORITY_DOCUMENT_EMPTY_OR_BINARY:'+path);
  return {repository,commit,path,gitBlobSha:x.sha,sha256:digest(b),bytes:b.length,text};
 }
+/** One Charter file at an immutable commit, with the same integrity checks. */
+export async function readCharterDocument(commit:string,path:string,api:ReadApi):Promise<string>{
+ if(!sha40.test(commit))throw Error('BUILDER_AUTHORITY_CHARTER_COMMIT_INVALID');
+ return (await readDoc(api,CHARTER,commit,path)).text;
+}
 export function builderAuthorityManifest(c:BuilderAuthorityContext){
  return {schema:'GACM_BUILDER_AUTHORITY_CONTEXT_V1',charterCommit:c.charterCommit,gcuCommit:c.gcuCommit,
   documents:c.documents.map(({text,...metadata})=>metadata)};

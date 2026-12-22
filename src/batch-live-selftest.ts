@@ -265,6 +265,24 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  assert.equal(timeoutEvidence.contract,slowDigest);assert.equal(timeoutEvidence.candidate,timeoutEvidence.after);
  assert.equal(slowState.executionCount,1);assert.deepEqual(slowState.familyAttempts,{});
  assert.equal(slowState.accepted.length,0);
+ // Every run above left its errors behind. A repeat refuses fresh work both before signing and at dispatch.
+ const {identifyError,repeatErrorDirectory,repeatedErrors}=await import('./repeat-errors.js');
+ const {beginOwnerLaunchChecklist}=await import('./batch-live.js');
+ const memory=repeatErrorDirectory(proof,'sandbox');
+ const seen=await Promise.all((await readdir(memory)).map(async f=>JSON.parse(await readFile(path.join(memory,f),'utf8'))));
+ assert.ok(seen.some(e=>e.runId===plan.batchId+'-T1-1'),'repaired T1 failure must be recorded');
+ for(const id of [plan.batchId,negative.batchId,slow.batchId])assert.ok(seen.some(e=>e.batchId===id),id);
+ assert.deepEqual(await repeatedErrors(proof,'sandbox'),[]);
+ const next=structuredClone(slow);next.batchId='signed-fixture-004';next.approval.authorityRecord='batch-approval-repeat';
+ await qualifySyntheticLivePlan(next as any,root,source,execRoot);
+ const again={...seen.find(e=>e.batchId===negative.batchId),batchId:'signed-fixture-earlier'};
+ await writeFile(path.join(memory,sha(identifyError('sandbox',again).occurrence)+'.json'),JSON.stringify(again));
+ // The fixture commit is not a Charter commit, so its ledger is unavailable and the gate must fail closed.
+ await assert.rejects(beginOwnerLaunchChecklist(next as any,root),/REPEAT_ERROR_LEDGER_UNAVAILABLE/);
+ const nextRecord={...record,batchId:next.batchId,authorityId:next.approval.authorityRecord,frozenDigest:next.approval.frozenDigest};
+ await writeFile(path.join(approvalDir,next.approval.authorityRecord+'.json'),JSON.stringify({...nextRecord,signature:sign(null,Buffer.from(canonical(nextRecord)),privateKey).toString('base64')}));
+ await assert.rejects(runApprovedBatch(next as any),/REPEAT_ERROR_LEDGER_UNAVAILABLE/);
+ await assert.rejects(readdir(path.join(proof,'BATCH-'+next.batchId)),{code:'ENOENT'});
  }finally{
   for(const key of Object.keys(process.env))if(/^(GACM_|PRYSM_GACM_|GIT_CONFIG_)/i.test(key))delete process.env[key];
   Object.assign(process.env,inherited);
