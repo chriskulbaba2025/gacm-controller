@@ -111,7 +111,7 @@ const controller=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..')
 test('one source of truth: codex exec uses the same sandbox config as the probe',async()=>{
  const src=await readFile(path.join(controller,'src','batch-live.ts'),'utf8');
  assert.doesNotMatch(src,/windows\.sandbox=/,'batch-live.ts must not hard-code sandbox config');
- assert.match(src,/'exec'[\s\S]{0,200}'--sandbox',executorSandboxMode\(p\),\.\.\.executorSandboxConfigArgs\(p\)/);
+ assert.match(src,/'exec'[\s\S]{0,200}'--sandbox',executorSandboxMode\(p,t\),\.\.\.executorSandboxConfigArgs\(p\)/);
  assert.match(src,/'sandbox','-P',':workspace',\.\.\.executorSandboxConfigArgs\(p\)/);
 });
 

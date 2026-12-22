@@ -7,9 +7,10 @@ import {normalizeProjectRemote,sameProjectRemote} from './project-authority-regi
 import {HELD_CONTINUATION_SCHEMA} from './operational-readiness.js';
 import {assertBatchStateConsistency,canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
 import {approvalCoversBatchWindow} from './execution-timing.js';
-/** One additional execution, explicitly frozen in the ordinary owner-signed successor.
- * No new signature scheme, refund, or alternate objective identity. */
-export type ObjectiveBudgetAmendment={schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1';familyId:string;successorBatchId:string;parentBatchId:string;parentFrozenDigest:string;parentStateSha256:string;previousCeiling:number;newCeiling:number;priorExecutions:number};
+/** V1 retains the historical +1 rule. V2 authorizes exactly one repair and
+ * one read-only qualification on an exhausted family, with ordinary owner signing.
+ * Neither version refunds an attempt or changes the objective identity. */
+export type ObjectiveBudgetAmendment={schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'|'GACM_OBJECTIVE_BUDGET_AMENDMENT_V2';familyId:string;successorBatchId:string;parentBatchId:string;parentFrozenDigest:string;parentStateSha256:string;previousCeiling:number;newCeiling:number;priorExecutions:number};
 export type ObjectiveBudget={schema:'GACM_OBJECTIVE_BUDGET_V1';familyId:string;maxTotalExecutions:number;priorBatchIds:string[];amendment?:ObjectiveBudgetAmendment};
 const hash=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const safe=/^[A-Za-z0-9._-]{3,120}$/;
@@ -22,8 +23,17 @@ export function assertObjectiveBudget(p:BatchPlan){
  if(b.amendment!==undefined){
   const a=b.amendment,digest=/^[a-f0-9]{64}$/;
   const keys=['schema','familyId','successorBatchId','parentBatchId','parentFrozenDigest','parentStateSha256','previousCeiling','newCeiling','priorExecutions'].sort();
-  if(!a||typeof a!=='object'||Array.isArray(a)||canonical(Object.keys(a).sort())!==canonical(keys)||a.schema!=='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'||a.familyId!==b.familyId||a.successorBatchId!==p.batchId||a.parentBatchId!==b.priorBatchIds.at(-1)||typeof a.parentBatchId!=='string'||!safe.test(a.parentBatchId)||typeof a.parentFrozenDigest!=='string'||!digest.test(a.parentFrozenDigest)||typeof a.parentStateSha256!=='string'||!digest.test(a.parentStateSha256)||!Number.isSafeInteger(a.previousCeiling)||a.previousCeiling<1||a.newCeiling!==a.previousCeiling+1||a.newCeiling!==b.maxTotalExecutions||!Number.isSafeInteger(a.priorExecutions)||a.priorExecutions<1||a.priorExecutions>a.previousCeiling||p.standingAuthority!==undefined||p.continuation?.schema!==HELD_CONTINUATION_SCHEMA||p.continuation.parentStateSha256!==a.parentStateSha256)
+  const increment=a?.schema==='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'?1:a?.schema==='GACM_OBJECTIVE_BUDGET_AMENDMENT_V2'?2:0;
+  if(!a||typeof a!=='object'||Array.isArray(a)||canonical(Object.keys(a).sort())!==canonical(keys)||!increment||a.familyId!==b.familyId||a.successorBatchId!==p.batchId||a.parentBatchId!==b.priorBatchIds.at(-1)||typeof a.parentBatchId!=='string'||!safe.test(a.parentBatchId)||typeof a.parentFrozenDigest!=='string'||!digest.test(a.parentFrozenDigest)||typeof a.parentStateSha256!=='string'||!digest.test(a.parentStateSha256)||!Number.isSafeInteger(a.previousCeiling)||a.previousCeiling<1||a.newCeiling!==a.previousCeiling+increment||a.newCeiling!==b.maxTotalExecutions||!Number.isSafeInteger(a.priorExecutions)||a.priorExecutions<1||a.priorExecutions>a.previousCeiling||p.standingAuthority!==undefined||p.continuation?.schema!==HELD_CONTINUATION_SCHEMA||p.continuation.parentStateSha256!==a.parentStateSha256)
    throw Error('OBJECTIVE_BUDGET_AMENDMENT_INVALID');
+  if(increment===2&&(
+    a.priorExecutions!==a.previousCeiling||p.maxExecutions!==2||p.maxProviderSpendUsd!==0||
+    (p.estimatedProviderSpendUsd??0)!==0||!p.projectAttachmentDigest||
+    p.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1'||p.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1'||
+    p.businessDispatch!==undefined||p.executionKind!==undefined||
+    !Array.isArray(p.tranches)||p.tranches.length!==2||p.tranches.some(t=>t.maxAttempts!==1)||
+    !Array.isArray(p.tranches[1]?.forbiddenPaths)||!p.tranches[1].forbiddenPaths.includes('**')
+  ))throw Error('OBJECTIVE_BUDGET_TWO_STEP_SCOPE_DENIED');
  }
  return b;
 }

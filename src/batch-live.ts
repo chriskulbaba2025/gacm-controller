@@ -701,7 +701,7 @@ export class LiveAdapters implements BatchAdapters{
   await this.assertStandingCurrent(p);
    const timeout=codexTimeoutMs(p.maxDurationSeconds,p.maxSessionDurationSeconds,this.remainingBatchMs());
    const r=await cmd(process.execPath,[CODEX_CLI_JS,'exec','-C',this.worktree,'-m',ex.model,
-    '-c','model_reasoning_effort="'+ex.reasoningEffort+'"','--sandbox',executorSandboxMode(p),...executorSandboxConfigArgs(p),
+    '-c','model_reasoning_effort="'+ex.reasoningEffort+'"','--sandbox',executorSandboxMode(p,t),...executorSandboxConfigArgs(p),
     '-c','approval_policy="never"',...nativeExecutorContextArgs(p),
      '--output-last-message',finalFile,this.builderAuthority?'-':prompt],this.worktree,timeout,process.env,this.builderAuthority?prompt:undefined);
   await writeFile(path.join(this.proof,runId+'-codex.log'),r.stdout+'\nSTDERR:\n'+r.stderr,'utf8');

@@ -145,3 +145,55 @@ test('owner-signed amendment permits precisely one additional cumulative attempt
   });
  }finally{await rm(root,{recursive:true,force:true});}
 });
+test('exhausted family permits one repair and one read-only qualification without erasing history',async t=>{
+ const root=await realpath(await mkdtemp(path.join(os.tmpdir(),'charter-two-step-')));
+ const dirs=['proof','plans','approvals','keys'];
+ const key=generateKeyPairSync('ed25519'),start=new Date().toISOString();
+ try{
+  for(const dir of dirs)await mkdir(path.join(root,dir));
+  await writeFile(path.join(root,'keys','owner-public.pem'),key.publicKey.export({type:'spki',format:'pem'}));
+  const parent=plan('two-step-parent');parent.maxExecutions=4;parent.tranches.forEach(x=>x.maxAttempts=2);freeze(parent);
+  const base=path.join(root,'proof','BATCH-'+parent.batchId),file=path.join(base,'state',parent.batchId+'.json');
+  await mkdir(path.dirname(file),{recursive:true});
+  await writeFile(path.join(root,'plans',parent.batchId+'.json'),JSON.stringify(parent));
+  await writeFile(path.join(base,'frozen-plan.json'),JSON.stringify(parent));
+  const state:BatchState={schema:'GACM_SEQUENTIAL_BATCH_STATE_V1',batchId:parent.batchId,frozenDigest:parent.approval.frozenDigest,phase:'COMPLETE',trancheIndex:2,attempts:{ONE:2,TWO:2},familyAttempts:{'PRODUCT_DEFECT:fixture':1},executionCount:4,startedAt:start,reservedSpendUsd:0,actualSpendUsd:0,inFlight:null,accepted:parent.tranches.map(x=>({trancheId:x.id,runId:'fixture-'+x.id,workspaceId:'fixture',changeDigest:'d'.repeat(64),evidenceRefs:['fixture']})),lastCandidate:null};
+  await writeFile(file,JSON.stringify(state));const digest=h(await readFile(file));
+  const approval={schema:'GACM_SIGNED_BATCH_APPROVAL_V1',status:'APPROVED',batchId:parent.batchId,authorityId:parent.approval.authorityRecord,approverId:parent.approval.approverId,frozenDigest:frozenDigest(parent),expiresAt:new Date(Date.parse(start)+7200000).toISOString()};
+  await writeFile(path.join(root,'approvals',parent.batchId+'.json'),JSON.stringify({...approval,signature:sign(null,Buffer.from(canonical(approval)),key.privateKey).toString('base64')}));
+  const child=plan('two-step-child');
+  child.continuation={schema:'GACM_HELD_BATCH_CONTINUATION_V1',parentStatePath:file,parentStateSha256:digest};
+  child.projectAttachmentDigest='d'.repeat(64);
+  child.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
+  child.verifierInputPolicy='GACM_REVIEWED_INPUT_MANIFEST_V1';
+  child.tranches[1]!.forbiddenPaths=['**'];
+  child.objectiveBudget={...child.objectiveBudget!,maxTotalExecutions:6,priorBatchIds:[parent.batchId],amendment:{schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V2',familyId:objectiveFamilyId(child),successorBatchId:child.batchId,parentBatchId:parent.batchId,parentFrozenDigest:frozenDigest(parent),parentStateSha256:digest,previousCeiling:4,newCeiling:6,priorExecutions:4}};freeze(child);
+  await t.test('admission preserves four attempts, family failures and original bytes',async()=>{
+   const r=await readObjectiveBudget(child,root);assert.equal(r.priorExecutions,4);assert.equal(r.remaining,2);assert.equal(r.priorRepairFamilies['PRODUCT_DEFECT:fixture'],1);
+   assert.equal((await readObjectiveBudget(child,root,2)).remaining,0);assert.equal(h(await readFile(file)),digest);
+   await assert.rejects(readObjectiveBudget(child,root,3),/OBJECTIVE_CURRENT_EXECUTION_COUNT_OR_ROOT_INVALID/);
+  });
+  await t.test('scope and amended ceiling cannot widen',async()=>{
+   const reject=async(fn:(p:BatchPlan)=>void,reason:RegExp)=>{const x=structuredClone(child);fn(x);freeze(x);await assert.rejects(readObjectiveBudget(x,root),reason);};
+   const scope=/OBJECTIVE_BUDGET_TWO_STEP_SCOPE_DENIED/;
+   await reject(x=>{x.maxExecutions=3;},scope);
+   await reject(x=>{x.maxProviderSpendUsd=1;},scope);
+   await reject(x=>{x.tranches[1]!.forbiddenPaths=[];},scope);
+   await reject(x=>{x.tranches[0]!.maxAttempts=2;},scope);
+   await reject(x=>{delete x.projectAttachmentDigest;},scope);
+   await reject(x=>{delete x.preparationProtocol;},scope);
+   await reject(x=>{delete x.verifierInputPolicy;},scope);
+   await reject(x=>{x.objectiveBudget!.amendment!.newCeiling=7;x.objectiveBudget!.maxTotalExecutions=7;},/OBJECTIVE_BUDGET_AMENDMENT_INVALID/);
+   await reject(x=>{x.objectiveBudget!.amendment!.parentFrozenDigest='f'.repeat(64);},/OBJECTIVE_AMENDMENT_PARENT_OR_LEDGER_DRIFT/);
+   await reject(x=>{x.continuation!.parentStateSha256='f'.repeat(64);x.objectiveBudget!.amendment!.parentStateSha256='f'.repeat(64);},/OBJECTIVE_CONTINUATION_PARENT_DIGEST_DRIFT/);
+  });
+  await t.test('runner selects read-only mode only for qualification',async()=>{
+   const {executorSandboxMode}=await import('./executor-sandbox.js');
+   assert.equal(executorSandboxMode(child,child.tranches[0]),'workspace-write');
+   assert.equal(executorSandboxMode(child,child.tranches[1]),'read-only');
+   assert.equal(executorSandboxMode(child),'workspace-write');
+   const v1=structuredClone(child);v1.objectiveBudget!.amendment!.schema='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1';
+   assert.equal(executorSandboxMode(v1,v1.tranches[1]),'workspace-write');
+  });
+ }finally{await rm(root,{recursive:true,force:true});}
+});

@@ -224,6 +224,23 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    await put(parentPath,{...state,executionCount:0});await assert.rejects(registeredPreparationManifest(prepared,files,authority),/OBJECTIVE_CONTINUATION_PARENT_DIGEST_DRIFT/);await put(parentPath,state);
    const wrongManifest={...reg.manifest,retainedWrapper:{path:path.join(authority,'contracts','foreign-wrapper.ps1'),sha256:h(wrapperBytes)}};await writeFile(wrongManifest.retainedWrapper.path,wrapperBytes);const wrongHash=await put(reg.manifestPath,wrongManifest);await put(receiptPath,{...receipt,artifactManifestSha256:wrongHash});await assert.rejects(validateReadinessReceipt(prepared,authority,new Date(),startSha,true),/READINESS_CONTINUATION_REGISTERED_IDENTITY_DRIFT/);
    await put(reg.manifestPath,reg.manifest);await put(receiptPath,receipt);await rm(reg.manifestPath);await put(path.join(evidenceDir,'REGISTERED-ARTIFACTS.json'),reg.manifest);await assert.rejects(validateReadinessReceipt(prepared,authority,new Date(),startSha,true),/ENOENT/);await put(reg.manifestPath,reg.manifest);assert.ok(await validateReadinessReceipt(prepared,authority,new Date(),startSha,true));
+   // Synthetic exhausted parent: stage a V2 successor through the actual native
+   // preparation path, without creating a real owner signature or live proof.
+   const complete={...state,phase:'COMPLETE',trancheIndex:2,attempts:{'PREP-ONE':1,'PREP-TWO':1},executionCount:2,
+    accepted:parent.tranches.map(x=>({trancheId:x.id,runId:'fixture-'+x.id,workspaceId:'fixture',changeDigest:'d'.repeat(64),evidenceRefs:['fixture']}))};
+   const completeHash=await put(parentPath,complete);
+   const successor=structuredClone(child);successor.batchId='two-step-native-child';successor.approval.authorityRecord=successor.batchId;
+   successor.continuation!.parentStateSha256=completeHash;successor.tranches[1]!.forbiddenPaths=['**'];successor.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
+   successor.objectiveBudget!.maxTotalExecutions=4;successor.objectiveBudget!.amendment={...successor.objectiveBudget!.amendment!,schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V2',successorBatchId:successor.batchId,parentStateSha256:completeHash,previousCeiling:2,newCeiling:4,priorExecutions:2};
+   successor.approval.frozenDigest=frozenDigest(successor);await save('draft-plan.json',successor);
+   const stagedV2=path.join(dir,'two-step-staged'),resultV2=await stageNativePreparation(input,stagedV2,authority);
+   assert.equal(resultV2.status,'STAGED_NOT_REGISTERED');
+   const preparedV2=JSON.parse(await readFile(path.join(stagedV2,'plans',successor.batchId+'.json'),'utf8')) as BatchPlan;
+   const ledgerV2=await readObjectiveBudget(preparedV2,authority);
+   assert.equal(ledgerV2.priorExecutions,2);assert.equal(ledgerV2.remaining,2);
+   assert.equal(ledgerV2.priorRepairFamilies['PRODUCT_DEFECT:fixture'],1);
+   assert.equal(h(await readFile(parentPath)),completeHash);
+   await put(parentPath,state);
   });
  }finally{await rm(temporary,{recursive:true,force:true});}
 });
