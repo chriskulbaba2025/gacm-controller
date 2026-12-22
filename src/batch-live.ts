@@ -12,7 +12,8 @@ import {acquireExecutionLock,acquireProjectExecutionLock,makeProjectResources,ex
 import {verifierFailureDetail,classifyVerifierFailure,classifyVerifierDiagnostic,type VerifierFailureClass} from './verifier-diagnostics.js';
 import {verifierScratch,builderModifiedVerifierInputs,runFrozenVerifierControl,verifierIntegrityReason,assertDeclaredNpmInputs,assertVerifierIntegrityAdmission} from './verifier-integrity.js';
 import {DependencySnapshotCache} from './dependency-snapshot.js';
-import {resolveBuilderAuthorityContext,formatBuilderAuthorityContext,builderAuthorityManifest,type BuilderAuthorityContext} from './builder-authority-context.js';
+import {recordRunErrors,assertRepeatedErrorsLearned} from './repeat-errors.js';
+import {resolveBuilderAuthorityContext,readCharterDocument,formatBuilderAuthorityContext,builderAuthorityManifest,type BuilderAuthorityContext} from './builder-authority-context.js';
 import {validateContextSources,contextFailureSummary,safeContextPath} from './context-integrity.js';
 import {allowed,scopeChanges,scopeHandoff,verifyChecklistDestinations,normalizeChecklist} from './batch-scope-policy.js';
 import {ActionGate,recipeDigest,validateRecipe,type Recipe} from './batch-action-gate.js';
@@ -1210,6 +1211,17 @@ async function launchEnvironment(p:BatchPlan){
  const npmCli=process.platform==='win32'?await resolveNpmCliOnWindows():undefined;
  return {platform:process.platform,node:process.version,arch:process.arch,npmCliPath:npmCli??null,npmCliSha256:npmCli?sha(await readFile(npmCli)):null,codexCliSha256:sha(await readFile(CODEX_CLI_JS)),packageSha256:await hashIfPresent(path.join(w,'package.json')),lockfileSha256:await hashIfPresent(path.join(w,'package-lock.json')),installedLockSha256:await hashIfPresent(path.join(w,'node_modules','.package-lock.json'))};
 }
+/** Fresh work only: an existing batch keeps its signed Charter commit and native recovery rules. */
+async function assertErrorsLearned(p:BatchPlan,proofRoot:string,authorityPath:string){
+ await assertRepeatedErrorsLearned(proofRoot,p.project,async()=>{
+  const {commit}=await readCanonicalAuthority(authorityPath);
+  return readCharterDocument(commit,'memory/repeat_errors.json',async endpoint=>{
+   const r=await cmd('gh',['api',endpoint],controllerRoot(),30000);
+   if(r.code!==0||r.termination)throw Error('CHARTER_SOURCE_UNAVAILABLE');
+   return JSON.parse(r.stdout);
+  });
+ });
+}
 type LaunchContext=Awaited<ReturnType<typeof launchContext>>;
 async function readLaunchChecklistReceipt(p:BatchPlan,root:string,context:LaunchContext){
  const file=launchReceiptPath(root,p);
@@ -1254,6 +1266,7 @@ export async function beginOwnerLaunchChecklist(p:BatchPlan,root:string){
  try{
   if(await proofPathExists(batchProofLocation(p.project,p.batchId).proofDirectory))throw Error('EXISTING_BATCH_PROOF_DO_NOT_REPLAY');
   if(await proofPathExists(path.join(resolvedRoot,'approvals',p.approval.authorityRecord+'.json')))throw Error('EXISTING_OWNER_APPROVAL_DO_NOT_RESIGN');
+  await assertErrorsLearned(p,lockRoot,path.join(resolvedRoot,'authority','CANONICAL-AUTHORITY.md'));
   const ctx=await launchContext(p,resolvedRoot),receiptFile=launchReceiptPath(resolvedRoot,p);
   const scratchBase=path.join(resolvedRoot,'launch-checks');await mkdir(scratchBase,{recursive:true});await physicalReadinessPath(scratchBase);
   scratch=await mkdtemp(path.join(scratchBase,p.batchId+'-'));
@@ -1336,6 +1349,8 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   const admitted=(a:Awaited<ReturnType<typeof verifyBatchApproval>>)=>a.status==='PASS'&&a.digest===digest&&a.authorityId===plan.approval.authorityRecord;
   // A rejected initial signature is not a dispatch. Do not consume a batch identity or create terminal product proof.
   if(!prior&&!admitted(approved))throw Error('FRESH_BATCH_APPROVAL_MISSING_STALE_OR_UNTRUSTED_NO_PROOF');
+  const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
+  if(!prior)await assertErrorsLearned(plan,lockRoot,authorityPath);
   if(admitted(approved)&&(!prior||prior.executionCount===0)){
    const trustedRoot=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
    if(!trustedRoot)throw Error('LAUNCH_PROTECTED_ROOT_REQUIRED');
@@ -1361,9 +1376,9 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   const current=await readFile(planFile,'utf8').catch(e=>{if(e.code==='ENOENT')return null;throw e;});
   if(current!==null&&current!==body)throw Error('FROZEN_PLAN_CHANGED');
   if(current===null)await writeFile(planFile,body,{flag:'wx'});
-  const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
   const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
-  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery,verifyPreserved:options.verifyPreserved,initialStartedAt});}
+  try{const state=await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery,verifyPreserved:options.verifyPreserved,initialStartedAt});
+   await recordRunErrors(lockRoot,plan.project,proof,state);return state;}
   finally{await adapter.closeDependencyCache();}
  }finally{await release();}
 }

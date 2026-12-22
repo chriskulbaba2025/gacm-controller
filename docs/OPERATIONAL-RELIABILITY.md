@@ -53,3 +53,15 @@ For a canonical preparation plan, during registration retain the original unsign
 The preparation record describes a historical `STAGED_NOT_REGISTERED` observation. Admission checks the exact starting workspace, source, plan, policy, protected root and prepared file identities. Independent design approval, expiry, controller identity, protected registration, executable launch checks and owner approval remain separate requirements. For canonical preparations, status alone or a missing workspace fails closed. Plans whose frozen identity predates the preparation protocol retain their original registered review and qualification checks, including continuations. Missing launch evidence still blocks execution. An unknown protocol is refused. The plan selects the validation path, so submitting an older record cannot change a canonical plan. Preserve existing approvals, terminal history and accepted work. Never relabel old evidence or replay a batch to migrate it. An unstarted plan with incompatible evidence requires owner review before use.
 
 After candidate creation, each successful native frozen control must match the actual check, tranche, source and observed candidate. Prior work must be revalidated on that same candidate. The terminal decision consumes independent results for the frozen objective and all required criteria. Product-specific observations belong to each application's frozen checks. Only a completed batch can supply its final evidence. A design receipt cannot satisfy these checks. Neither phase grants activation, deployment, publication or external spending.
+
+## Repeated errors
+
+After every run, `runApprovedBatch` saves each error to `<proof root>/repeat-errors/<project>/`: independent check failures, including repaired ones, and the final HOLD or FAIL reason. When the same error has two occurrences, new batches for that project are refused before signing and again before dispatch, with `REPEATED_ERROR_UNRESOLVED`. Existing batches keep their signed Charter commit and native recovery rules.
+
+To continue, in a `gacm-trial` checkout:
+
+1. `python -m gacm learn ingest --project <project> --evidence <that folder>`
+2. `python -m gacm learn resolve --id RE-... --root-cause "..." --prevention "..." --check "..."`
+3. Merge the change, refresh the canonical authority snapshot to that commit, and prepare new plans from it. Builders then receive the prevention rule.
+
+The gate reads `memory/repeat_errors.json` at the canonical authority commit. A later occurrence needs a new lesson. An unavailable ledger or damaged evidence file also refuses new batches. Usage limits, provider outages and killed processes are not recorded. Runs from before this change are not counted. A run that throws before returning a state is recorded when that batch next runs. Never delete evidence to clear a refusal.
