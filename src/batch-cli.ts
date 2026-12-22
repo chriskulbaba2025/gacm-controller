@@ -54,6 +54,15 @@ async function main(){
   if(s.phase!=='COMPLETE')process.exitCode=2;
   return;
  }
+ if(verb==='reconcile-preserved'){
+  // One exact historical reconciliation; records UNKNOWN and never launches.
+  if(!arg1||arg2||process.argv.length!==4)throw Error('Usage: batch:reconcile-preserved -- SITE-FACTORY-ARCHITECTURE-COMPLETION-002');
+  const root=process.env.GACM_TRUSTED_AUTHORITY_ROOT;
+  if(!root)throw Error('GACM_TRUSTED_AUTHORITY_ROOT_REQUIRED');
+  const {reconcileUnknownEffectPreserved}=await import('./historical-effect-reconciliation.js');
+  process.stdout.write(JSON.stringify(await reconcileUnknownEffectPreserved(root,arg1),null,2)+'\n');
+  return;
+ }
  if(verb==='continuation'){
   // Usage: continuation <absolute-registered-plan.json> [--confirm-recovery <CLASS>]
   const rest=process.argv.slice(4);

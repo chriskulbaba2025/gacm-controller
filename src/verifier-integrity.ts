@@ -108,7 +108,9 @@ export async function inspectFrozenVerifierInputs(c:IntegrityCheck,modified:read
 export async function assertVerifierIntegrityAdmission(c:IntegrityCheck,changed:readonly string[],d:Pick<FrozenControlDeps,'root'|'startSha'|'baseline'>):Promise<void>{
  const modified=builderModifiedVerifierInputs(c,changed);
  if(!modified.length)return;
- const result=await inspectFrozenVerifierInputs(c,modified,d);
+ const reviewed=(c as IntegrityCheck&{reviewedInputs?:{verifierFiles?:Array<{path:string;sha256:string;baselinePath?:string}>}}).reviewedInputs;
+ const baseline=d.baseline??(async(name:string)=>{const entry=reviewed?.verifierFiles?.find(f=>f.path===name);if(!entry?.baselinePath)return gitBaselineBytes(d.root,d.startSha,name);try{const file=entry.baselinePath,st=await lstat(file);if(!path.isAbsolute(file)||st.isSymbolicLink()||!st.isFile()||path.resolve(await realpath(file)).toLowerCase()!==path.resolve(file).toLowerCase())return null;const bytes=await readFile(file);return createHash('sha256').update(bytes).digest('hex')===entry.sha256?bytes:null;}catch{return null;}});
+ const result=await inspectFrozenVerifierInputs(c,modified,{...d,baseline});
  if(result.status!=='READY')throw Error(verifierIntegrityReason(c.id,modified,result));
 }
 

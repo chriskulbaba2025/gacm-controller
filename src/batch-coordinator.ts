@@ -45,6 +45,8 @@ export type BatchPlan = {
   executionKind?:'DETERMINISTIC_IDENTITY_V1';
   preparationProtocol?:'GACM_CANONICAL_PREPARATION_V1';
   objectiveBudget?:import('./objective-budget.js').ObjectiveBudget;
+  /** Candidate-bound review metadata for frozen legacy checks; contract bytes remain unchanged. */
+  reviewedVerifierInputs?:Record<string,{inputFiles:string[];reviewedInputs:import('./reviewed-verifier-inputs.js').ReviewedInputManifest & {assertionMode?:'FROZEN_INLINE';assertionSha256?:string}}>;
   continuation?: {schema:string;parentStatePath:string;parentStateSha256:string;priorContinuation?:{statePath:string;stateSha256:string};verifiedHandoff?:unknown};
   originalObjective?: string; requiredCriteria?: string[];
   projectAttachmentDigest?: string; governanceCommit?: string; governanceDigest?: string;

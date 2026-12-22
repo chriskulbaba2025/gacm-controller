@@ -11,8 +11,7 @@ import {approvalCoversBatchWindow} from './execution-timing.js';
  * one read-only qualification on an exhausted family, with ordinary owner signing.
  * Neither version refunds an attempt or changes the objective identity. */
 export type ObjectiveBudgetAmendment={schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'|'GACM_OBJECTIVE_BUDGET_AMENDMENT_V2';familyId:string;successorBatchId:string;parentBatchId:string;parentFrozenDigest:string;parentStateSha256:string;previousCeiling:number;newCeiling:number;priorExecutions:number};
-export type ObjectiveBudget={schema:'GACM_OBJECTIVE_BUDGET_V1';familyId:string;maxTotalExecutions:number;priorBatchIds:string[];amendment?:ObjectiveBudgetAmendment};
-const hash=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
+export type ObjectiveBudget={schema:'GACM_OBJECTIVE_BUDGET_V1';familyId:string;maxTotalExecutions:number;priorBatchIds:string[];amendment?:ObjectiveBudgetAmendment;diagnosisReset?:{schema:'GACM_DIAGNOSIS_RESET_EVIDENCE_V1';reportPath:string;reportSha256:string;candidateDigest:string}};const hash=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const safe=/^[A-Za-z0-9._-]{3,120}$/;
 export function objectiveFamilyId(p:Pick<BatchPlan,'project'|'repository'|'originalObjective'>){
  if(!p.originalObjective?.trim())throw Error('OBJECTIVE_FAMILY_ORIGINAL_OBJECTIVE_REQUIRED');
@@ -125,7 +124,15 @@ export async function readObjectiveBudget(p:BatchPlan,root:string,ownExecutions=
  else for(const x of history)if(x.plan.objectiveBudget&&x.plan.objectiveBudget.maxTotalExecutions!==b.maxTotalExecutions)throw Error('OBJECTIVE_FAMILY_OR_BUDGET_DRIFT:'+x.plan.batchId);
  // At zero remaining, already-executed evidence may still be verified. The coordinator guards every new dispatch with the signed maxExecutions bound.
  if(priorExecutions+ownExecutions>b.maxTotalExecutions)throw Error('OBJECTIVE_EXECUTION_BUDGET_EXHAUSTED');
- if(Object.values(families).some(n=>n>=3))throw Error('OBJECTIVE_THREE_FAILURE_DIAGNOSIS_RESET_REQUIRED');
+ if(Object.values(families).some(n=>n>=3)){
+  const reset=b.diagnosisReset;
+  if(!reset||reset.schema!=='GACM_DIAGNOSIS_RESET_EVIDENCE_V1'||!path.isAbsolute(reset.reportPath)||!/^[a-f0-9]{64}$/.test(reset.reportSha256)||reset.candidateDigest!==p.existingWorkspace?.initialCandidateDigest)throw Error('OBJECTIVE_THREE_FAILURE_DIAGNOSIS_RESET_REQUIRED');
+  const bytes=await readExactBytes(reset.reportPath);if(hash(bytes)!==reset.reportSha256)throw Error('OBJECTIVE_DIAGNOSIS_RESET_REPORT_DRIFT');
+  const report=JSON.parse(bytes.toString('utf8'));
+  const stateDigests=Object.fromEntries(history.map(x=>[x.plan.batchId,x.stateSha256]));
+  if(report.schema!=='GACM_DIAGNOSIS_RESET_REPORT_V1'||report.familyId!==b.familyId||report.candidateDigest!==reset.candidateDigest||canonical(report.priorBatchIds)!==canonical(b.priorBatchIds)||canonical(report.familyAttempts)!==canonical(families)||canonical(report.historicalStateDigests)!==canonical(stateDigests)||typeof report.diagnosis!=='string'||!report.diagnosis.trim()||!Array.isArray(report.failureReceipts)||!report.failureReceipts.length)throw Error('OBJECTIVE_DIAGNOSIS_RESET_REPORT_INVALID');
+  for(const r of report.failureReceipts){if(!r||typeof r.path!=='string'||!path.isAbsolute(r.path)||!/^[a-f0-9]{64}$/.test(r.sha256)||!pathKey(r.path).startsWith(pathKey(proof)+path.sep)||hash(await readExactBytes(r.path))!==r.sha256)throw Error('OBJECTIVE_DIAGNOSIS_RESET_EVIDENCE_DRIFT');}
+ }
  if(priorExecutions+p.maxExecutions>b.maxTotalExecutions)throw Error('OBJECTIVE_CONTINUATION_EXCEEDS_REMAINING_ATTEMPTS');
  return {familyId:b.familyId,priorExecutions,priorRepairFamilies:families,remaining:b.maxTotalExecutions-priorExecutions-ownExecutions};
 }

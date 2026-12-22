@@ -153,13 +153,27 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    const c=structuredClone(contract);delete (c.checks[0] as Partial<typeof c.checks[0]>).reviewedInputs;
    await refuse('missing-manifest',c,/TRANSITIVE_VERIFIER_MANIFEST_REQUIRED/);
   });
-  await t.test('same logical verifier with CRLF byte drift is refused before review',async()=>{
-   const c=structuredClone(contract);
-   await refuse('crlf-drift',c,/TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT/,
-    ()=>writeFile(path.join(workspace,'check.mjs'),verifierBytes.replace(/\n/g,'\r\n')),
-    ()=>writeFile(path.join(workspace,'check.mjs'),verifierBytes),true);
-  });
-  await t.test('candidate-authored verifier without Git baseline is refused before review',async()=>{
+  await t.test('CRLF verifier drift is admitted only through the exact reviewed frozen baseline',async()=>{
+   const c=structuredClone(contract),destination=path.join(dir,'crlf-drift');
+   const crlf=Buffer.from(String(verifierBytes).replace(/\n/g,'\r\n'));
+   try{
+    await writeFile(path.join(workspace,'check.mjs'),crlf);
+    const draft=structuredClone(p);
+    draft.existingWorkspace!.initialCandidateDigest=(await snapshot(workspace,startSha)).digest;
+    draft.tranches[1].verificationContractDigest=h(canonical(c));
+    await save('draft-plan.json',draft);await save('contracts/PREP-TWO.json',c);
+    const r=spawnSync(process.execPath,['--import','tsx','src/batch-cli.ts','prepare',input,destination],{cwd:process.cwd(),env:{...process.env,GACM_TRUSTED_AUTHORITY_ROOT:authority},encoding:'utf8',timeout:30000,windowsHide:true});
+    assert.equal(r.status,0,r.stderr||r.stdout);
+    const receipt=JSON.parse(await readFile(path.join(destination,'PREPARATION-RECEIPT.json'),'utf8'));
+    assert.equal(receipt.status,'STAGED_NOT_REGISTERED');assert.equal(receipt.verifierIntegrity.status,'PASS');
+    assert.deepEqual(await readFile(path.join(workspace,'check.mjs')),crlf,'qualification must preserve exact candidate bytes');
+    assert.deepEqual(await readdir(path.join(authority,'approvals')),[]);
+    assert.deepEqual(await readdir(path.join(authority,'proof')),[]);
+   }finally{
+    await rm(destination,{recursive:true,force:true});await save('draft-plan.json',p);await save('contracts/PREP-TWO.json',contract);
+    await writeFile(path.join(workspace,'check.mjs'),verifierBytes);
+   }
+  });  await t.test('candidate-authored verifier without Git baseline is refused before review',async()=>{
    const bytes='console.log("false PASS");\n',file='new.test.mjs';
    const c=structuredClone(contract);c.checks[0]={...c.checks[0],args:[file],inputFiles:[file],reviewedInputs:{...c.checks[0].reviewedInputs,verifierFiles:[{path:file,sha256:h(bytes),role:'ASSERTION'}]}};
    await refuse('missing-baseline',c,/TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT/,
