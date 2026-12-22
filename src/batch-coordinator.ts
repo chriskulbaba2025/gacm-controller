@@ -89,6 +89,7 @@ export interface BatchAdapters {
   prepareDispatch?(plan:BatchPlan,tranche:FrozenTranche):Promise<void>;
   execute(plan:BatchPlan,tranche:FrozenTranche,attempt:number,operationId:string,prior:Candidate|null,mode?:ExecutionMode,executor?:ExecutorChoice):Promise<ExecutionReceipt>;
   verify(plan:BatchPlan,tranche:FrozenTranche,receipt:ExecutionReceipt):Promise<VerificationReceipt>;
+  verifyPreserved?(plan:BatchPlan,state:BatchState,expected:string):Promise<VerificationReceipt>;
   resumeVerification?(plan:BatchPlan,tranche:FrozenTranche,receipt:ExecutionReceipt):Promise<VerificationReceipt>;
   verifyCandidateScope(plan:BatchPlan,tranche:FrozenTranche,receipt:ExecutionReceipt):Promise<void>;
   revalidateAccepted(plan:BatchPlan,state:BatchState,candidate:Candidate):Promise<{
@@ -136,6 +137,7 @@ export function canonical(value:unknown):string {
   return JSON.stringify(value);
 }
 /** Reject structurally contradictory persisted execution evidence before status, resume or budget reuse. */
+import {eligiblePreserved} from './preserved-verification.js';
 export function assertBatchStateConsistency(plan:BatchPlan,state:BatchState):void{
  if(state.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||state.batchId!==plan.batchId||state.frozenDigest!==frozenDigest(plan))
   throw Error('BATCH_STATE_IDENTITY_DRIFT');
@@ -332,11 +334,11 @@ export class BatchCoordinator {
     return deadline!==null&&this.now().getTime()>=deadline;
   }
   /** `confirmRecovery`: operator's exact failure-class token asserting a blocked cause was corrected (Charter E). */
-  async run(plan:BatchPlan,options:{confirmRecovery?:string;initialStartedAt?:string}={}):Promise<BatchState>{
+  async run(plan:BatchPlan,options:{confirmRecovery?:string;verifyPreserved?:string;initialStartedAt?:string}={}):Promise<BatchState>{
     assertPlan(plan);
     return this.store.withLock(plan.batchId,()=>this.runLocked(plan,options));
   }
-  private async runLocked(plan:BatchPlan,options:{confirmRecovery?:string;initialStartedAt?:string}={}):Promise<BatchState>{
+  private async runLocked(plan:BatchPlan,options:{confirmRecovery?:string;verifyPreserved?:string;initialStartedAt?:string}={}):Promise<BatchState>{
     const digest=frozenDigest(plan);
     const prior=await this.store.load(plan.batchId);
     if(options.initialStartedAt!==undefined){
@@ -352,6 +354,10 @@ export class BatchCoordinator {
     if(s.schema!=='GACM_SEQUENTIAL_BATCH_STATE_V1'||s.batchId!==plan.batchId||s.frozenDigest!==digest)
       throw Error('BATCH_IDENTITY_OR_CONTRACT_DRIFT');
     assertBatchStateConsistency(plan,s);
+    if(options.verifyPreserved!==undefined){
+      if(!prior||options.confirmRecovery!==undefined||!this.adapters.verifyPreserved)throw Error('PRESERVED_EXPLICIT_REQUEST_REQUIRED');
+      eligiblePreserved(plan,s,options.verifyPreserved);
+    }
     const stop=async(reason:string,phase:'HOLD'|'FAIL'='HOLD')=>{
       s.phase=phase;s.reason=reason;await this.store.save(s);
       this.progress({batchId:s.batchId,trancheId:plan.tranches[s.trancheIndex]?.id??"terminal",accepted:s.accepted.length,total:plan.tranches.length,phase,reason});return s;
@@ -387,6 +393,26 @@ export class BatchCoordinator {
     await this.store.save(s);
     this.progress({batchId:s.batchId,trancheId:tranche.id,accepted:s.accepted.length,total:plan.tranches.length,phase:'PASS',nextTrancheId:plan.tranches[s.trancheIndex]?.id});
   };
+  if(options.verifyPreserved!==undefined){
+    const {t,receipt,op}=eligiblePreserved(plan,s,options.verifyPreserved);
+    const auth=await this.adapters.verifyApproval(plan,digest,s.startedAt);
+    if(auth.status!=='PASS'||auth.digest!==digest||auth.authorityId!==plan.approval.authorityRecord)
+      throw Error('PRESERVED_APPROVAL_INVALID');
+    if(this.expired(plan,s))throw Error('BATCH_DURATION_LIMIT');
+    await this.adapters.preflight(plan,structuredClone({...s,lastCandidate:receipt.candidate}));
+    if(this.expired(plan,s))throw Error('BATCH_DURATION_LIMIT');
+    const result=await this.adapters.verifyPreserved!(plan,s,options.verifyPreserved);
+    const candidateDigest=receipt.candidate.changeDigest,operationId=op+':preserved';
+    s.intents.push({operationId,trancheId:t.id,kind:'VERIFICATION',runId:receipt.runId,candidateDigest});
+    s.outcomes.push({operationId:op,kind:'BUILDER',status:'BLOCKED',candidateDigest},
+      {operationId,kind:'VERIFICATION',status:result.status,candidateDigest,evidenceRefs:result.evidenceRefs});
+    if(!result.authorityCurrent||!result.receiptValid||result.receiptCandidateDigest!==candidateDigest||
+       result.objectiveId!==plan.originalObjective||result.receiptObjectiveId!==plan.originalObjective||
+       result.criteria?.[t.id]!=='PASS')return stop('PRESERVED_INDEPENDENT_RECEIPT_INVALID');
+    const failure=await acceptVerified(t,receipt,result);
+    if(failure)return stop('PRESERVED_VERIFICATION_HOLD:'+failure);
+    if(s.trancheIndex===plan.tranches.length)return s;
+  }
   if(s.inFlight?.receipt?.status==='EXECUTED'){
     const tranche=plan.tranches.find(t=>t.id===s.inFlight?.trancheId);
     if(!tranche||(!tranche.verificationRecovery&&!persistedVerificationInterruption(s)))
