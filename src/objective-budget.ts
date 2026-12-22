@@ -81,6 +81,14 @@ async function validateAmendmentLineage(p:BatchPlan,root:string,history:Historic
   const plan=all[i]!,b=assertObjectiveBudget(plan),am=b.amendment,parent=history[i-1];
   const prefix=history.slice(0,i).map(x=>x.plan.batchId);
   if(b.familyId!==p.objectiveBudget!.familyId||canonical(b.priorBatchIds)!==canonical(prefix))throw Error('OBJECTIVE_AMENDMENT_LINEAGE_DRIFT:'+plan.batchId);
+  // After a signed single successor, only another exhausted single V1
+  // slot may follow. A change of schema cannot reset the two-slot limit.
+  if(parent?.plan.tranches.length===1&&parent.plan.objectiveBudget?.amendment?.schema==='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'){
+   if(am?.schema!=='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'||plan.tranches.length!==1||
+      plan.maxExecutions!==1||plan.tranches[0].maxAttempts!==1||prior!==ceiling||
+      b.maxTotalExecutions>6||(b.maxTotalExecutions===6&&!plan.tranches[0].forbiddenPaths?.includes('**')))
+    throw Error('OBJECTIVE_SINGLE_SUCCESSOR_LINEAGE_DENIED:'+plan.batchId);
+  }
   if(i===0){if(am)throw Error('OBJECTIVE_AMENDMENT_ROOT_INVALID');ceiling=b.maxTotalExecutions;}
   else if(am){
    if(!parent||am.previousCeiling!==ceiling||am.parentBatchId!==parent.plan.batchId||am.parentFrozenDigest!==parent.plan.approval.frozenDigest||am.parentStateSha256!==parent.stateSha256||am.priorExecutions!==prior||pathKey(plan.continuation!.parentStatePath)!==pathKey(path.join(proof,'BATCH-'+parent.plan.batchId,'state',parent.plan.batchId+'.json')))throw Error('OBJECTIVE_AMENDMENT_PARENT_OR_LEDGER_DRIFT:'+plan.batchId);

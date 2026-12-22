@@ -259,6 +259,29 @@ test('isolated frozen control never writes through a parent replaced after valid
  }finally{await rm(x.root,{recursive:true,force:true});await rm(x.proof,{recursive:true,force:true});await rm(outside,{recursive:true,force:true});}
 });
 
+test('exact isolated control rejects missing ignored pins and byte drift before dispatch',async()=>{
+ const x=await repo();
+ try{
+  const {assertReviewedTransitiveInputs}=await import('./reviewed-verifier-inputs.js');
+  const bytes=Buffer.from([0,13,10,255]),pin=path.join(x.proof,'fixture.bin');
+  const digestOf=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
+  await writeFile(pin,bytes);await writeFile(path.join(x.root,'fixture.bin'),bytes);
+  await writeFile(path.join(x.root,'.gitignore'),'.env\nfixture.bin\n');
+  const name='src/add.test.mjs',c={...check,inputFiles:[name,'fixture.bin'],reviewedInputs:{
+   schema:'GACM_REVIEWED_TRANSITIVE_VERIFIER_INPUTS_V1' as const,productInputs:['src/add.mjs'],
+   verifierFiles:[{path:name,role:'ASSERTION' as const,sha256:digestOf(await readFile(path.join(x.root,name)))},
+    {path:'fixture.bin',role:'FIXTURE' as const,sha256:digestOf(bytes),baselinePath:pin}]}};
+  let runs=0;
+  const control=async()=>runFrozenVerifierControl(c,[],{...deps(x,(await snapshot(x.root,x.startSha)).digest),requireExactReviewedInputs:true,
+   run:async()=>{runs++;return {code:0,stdout:'',stderr:''};}});
+  await assertReviewedTransitiveInputs(x.root,x.startSha,c);
+  await assert.rejects(control(),/ENOENT.*fixture.bin/);assert.equal(runs,0);
+  await writeFile(path.join(x.root,'.gitignore'),'.env\n');
+  assert.equal((await control()).status,'PASS');assert.equal(runs,1);
+  await writeFile(path.join(x.root,'fixture.bin'),Buffer.from([0,10,255]));
+  await assert.rejects(control(),/TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT/);assert.equal(runs,1);
+ }finally{await rm(x.root,{recursive:true,force:true});await rm(x.proof,{recursive:true,force:true});}
+});
 test('isolated control excludes ignored secrets and unbound files',async()=>{
  const x=await repo();
  try{

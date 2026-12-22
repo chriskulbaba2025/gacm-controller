@@ -227,6 +227,14 @@ test('exhausted family permits one repair and one read-only qualification withou
    assertPlan(six);assert.equal(executorSandboxMode(six,six.tranches[0]),'read-only');
    const writable=structuredClone(six);writable.tranches[0].forbiddenPaths=[];
    assert.throws(()=>assertPlan(freeze(writable)),/INVALID_BATCH_LENGTH/);
+   // A valid standalone V2 shape must not reopen a signed single-slot chain.
+   const switched=structuredClone(six);
+   switched.maxExecutions=2;switched.tranches=structuredClone(child.tranches);
+   switched.objectiveBudget!.maxTotalExecutions=7;
+   Object.assign(switched.objectiveBudget!.amendment!,{schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V2',newCeiling:7});
+   assertPlan(freeze(switched));
+   await assert.rejects(readObjectiveBudget(switched,root),/OBJECTIVE_SINGLE_SUCCESSOR_LINEAGE_DENIED/);
+   await assert.rejects(readObjectiveBudget(writable,root),/OBJECTIVE_SINGLE_SUCCESSOR_LINEAGE_DENIED/);
    const ledger=await readObjectiveBudget(six,root);
    assert.equal(ledger.priorExecutions,5);assert.equal(ledger.remaining,1);
    assert.equal((await readObjectiveBudget(six,root,1)).remaining,0);

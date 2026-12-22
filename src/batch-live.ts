@@ -861,6 +861,7 @@ export class LiveAdapters implements BatchAdapters{
   if(ms<=0)throw Error('BATCH_DURATION_LIMIT');
   const result=await runFrozenVerifierControl(c,[],{root:this.worktree,startSha:this.plan.startSha,proofDir:this.proof,trancheId:t.id,candidateDigest:before.digest,
    digest:async()=>(await snapshot(this.worktree,this.plan.startSha)).digest,
+   requireExactReviewedInputs:this.plan.tranches.length===1,
    protectedRun:(_check,isolatedRoot,mounts)=>this.protectedFrozenCheck(exe,args,isolatedRoot,c.timeoutSeconds*1000,ms,mounts),
    run:async()=>{throw Error('UNPROTECTED_VERIFIER_FORBIDDEN');}});
   await verifyExternalInputs([c]);

@@ -52,6 +52,7 @@ export type FrozenControlDeps={
  /** Baseline bytes of a repository path at startSha, or null when it did not exist there. */
  baseline?:(name:string)=>Promise<Buffer|null>;
  dependencyCache?:DependencySnapshotCache;
+ requireExactReviewedInputs?:boolean;
  dependencyTimeoutMs?:number;
 };
 
@@ -249,6 +250,12 @@ export async function runFrozenVerifierControl(c:IntegrityCheck,modified:readonl
   await writeFile(journal,JSON.stringify({schema:'GACM_ISOLATED_VERIFIER_JOURNAL_V1',root:d.root,
    candidateDigest:before,baselineSha:d.startSha,files:baselines.map(b=>b.name),candidateModified:false})+'\n',{flag:'wx'});
   for(const {name,bytes} of baselines)await writeFile(path.join(isolated,name),bytes);
+  // Recheck after copy, mounts and restoration, before the runner can start.
+  // In particular, ignored fixtures must stay excluded and fail closed.
+  if(d.requireExactReviewedInputs){
+   const {assertReviewedTransitiveInputs}=await import('./reviewed-verifier-inputs.js');
+   await assertReviewedTransitiveInputs(isolated,d.startSha,c,true);
+  }
   const dependencyMounts=mounts.map(m=>m.relative);
   r=await (d.protectedRun?d.protectedRun(c,isolated,dependencyMounts):d.run(c,isolated)).catch(e=>({code:-1,stdout:'',stderr:String(e),termination:'SPAWN_ERROR'}));
   try{dependencyChanged=dependencyBefore!==(await dependencyTopology()).fingerprint;}
