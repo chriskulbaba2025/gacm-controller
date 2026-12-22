@@ -137,7 +137,7 @@ export async function stageNativePreparation(inputDirectory:string,outputDirecto
    if(files.has(rel))throw Error('PREPARATION_ARTIFACT_COLLISION');
    if(folder==='contracts'){
     const c=JSON.parse(bytes.toString('utf8'));
-    if(c.schema!=='GACM_BATCH_VERIFIER_V1'||!Array.isArray(c.checks)||!c.checks.length||c.checks.some((x: {inputFiles?:unknown[]})=>!Array.isArray(x.inputFiles)||!x.inputFiles.length))throw Error('PREPARATION_REVIEWED_VERIFIER_INPUTS_REQUIRED');
+    if(c.schema!=='GACM_BATCH_VERIFIER_V1'||!Array.isArray(c.checks)||!c.checks.length)throw Error('PREPARATION_REVIEWED_VERIFIER_INPUTS_REQUIRED');
    }
    files.set(rel,bytes);
   }

@@ -19,6 +19,7 @@
     "executor:failure:selftest": "tsx --test src/executor-failure-selftest.ts",
     "batch:continuation:selftest": "tsx --test src/continuation-selftest.ts",
     "batch:continuation": "tsx src/batch-cli.ts continuation",
+    "batch:reconcile-preserved": "tsx src/batch-cli.ts reconcile-preserved",
     "executor:sandbox:selftest": "tsx --test src/executor-sandbox-selftest.ts",
     "executor:policy:selftest": "tsx --test src/executor-policy-selftest.ts",
     "executor:recovery:selftest": "tsx --test src/executor-recovery-selftest.ts",

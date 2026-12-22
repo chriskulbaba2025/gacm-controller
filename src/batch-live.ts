@@ -36,7 +36,7 @@ import {verifyExternalInputs,type ExternalInput} from './check-inputs.js';
 import {controlFor,authorizeBaseline,recordBefore,readBefore,afterVerdict} from './cp03-control.js';
 import {readCodexCapacity} from './codex-capacity.js';
 import {readObjectiveBudget,assertObjectiveBudget} from './objective-budget.js';
-import {assertReviewedTransitiveInputs,type ReviewedInputManifest} from './reviewed-verifier-inputs.js';
+import {assertReviewedTransitiveInputs,reviewedCheckForPlan,type ReviewedInputManifest} from './reviewed-verifier-inputs.js';
 const sha=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const safeId=/^[A-Za-z0-9._-]{1,120}$/;
 const sameRemote=(a:string,b:string)=>a.trim().replace(/\.git$/i,'').toLowerCase()===b.trim().replace(/\.git$/i,'').toLowerCase();
@@ -1157,9 +1157,8 @@ export async function assertLaunchVerifierIntegrity(p:BatchPlan,contractRoot:str
   if(!safeId.test(t.id))throw Error('CHECK_CONTRACT_UNAVAILABLE');
   const contract=JSON.parse(await readFile(path.join(contractRoot,t.id+'.json'),'utf8')) as CheckContract;
   checkContract(contract);if(sha(canonical(contract))!==t.verificationContractDigest)throw Error('CHECK_CONTRACT_DRIFT');
-  if(p.verifierInputPolicy&&contract.checks.some(c=>!c.inputFiles?.length))throw Error('REVIEWED_VERIFIER_INPUT_MANIFEST_REQUIRED');
   await verifyExternalInputs(contract.checks);
-  for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(workspace,p.startSha,c);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
+  for(const raw of contract.checks){const c=reviewedCheckForPlan(p,t.id,raw);if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(workspace,p.startSha,c);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
  }
  if((await snapshot(workspace,p.startSha)).digest!==before.digest)throw Error('LAUNCH_VERIFIER_INTEGRITY_CANDIDATE_DRIFT');
 }
