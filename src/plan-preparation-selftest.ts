@@ -5,7 +5,8 @@ import {spawnSync,execFileSync} from 'node:child_process';
 import {mkdir,mkdtemp,readFile,writeFile,readdir,rm,realpath} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {canonical,frozenDigest,type BatchPlan} from './batch-coordinator.js';
+import {assertReviewedTransitiveInputs,type ReviewedInputManifest} from './reviewed-verifier-inputs.js';
+import {assertPlan,canonical,frozenDigest,type BatchPlan} from './batch-coordinator.js';
 import {objectiveFamilyId} from './objective-budget.js';
 import {stageNativePreparation,assertNativePreparation,registeredPreparationManifest,manifestForPreparedFiles,READINESS_GATE_NAMES} from './plan-preparation.js';
 import {snapshot} from './batch-live.js';
@@ -153,6 +154,23 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    const c=structuredClone(contract);delete (c.checks[0] as Partial<typeof c.checks[0]>).reviewedInputs;
    await refuse('missing-manifest',c,/TRANSITIVE_VERIFIER_MANIFEST_REQUIRED/);
   });
+  await t.test('external pin and transitive fixture must both match the reviewed bytes',async()=>{
+   const pin=path.join(dir,'reviewed.bin'),file=path.join(workspace,'fixture.bin');
+   const bytes=Buffer.from([0xff,0x0d,0x0a,0x00]),edited=Buffer.from([0xfe,0x0d,0x0a,0x00]);
+   const reviewedInputs:ReviewedInputManifest={schema:'GACM_REVIEWED_TRANSITIVE_VERIFIER_INPUTS_V1',
+    verifierFiles:[{path:'check.mjs',sha256:h(verifierBytes),role:'ASSERTION'},
+     {path:'fixture.bin',role:'FIXTURE',sha256:h(bytes),baselinePath:pin}],productInputs:[]};
+   const check={...contract.checks[0],inputFiles:['check.mjs','fixture.bin'],reviewedInputs};
+   const verify=()=>assertReviewedTransitiveInputs(workspace,startSha,check);
+   const drift=/TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT:fixture:fixture\.bin/;
+   try{
+    await writeFile(pin,bytes);await writeFile(file,bytes);
+    assert.deepEqual((await verify()).verifierFiles,['check.mjs','fixture.bin']);
+    await writeFile(file,edited);await assert.rejects(verify,drift);
+    await writeFile(file,bytes);await writeFile(pin,edited);await assert.rejects(verify,drift);
+    await writeFile(pin,bytes);await verify();
+   }finally{await rm(file,{force:true});await rm(pin,{force:true});}
+  });
   await t.test('CRLF verifier drift is admitted only through the exact reviewed frozen baseline',async()=>{
    const c=structuredClone(contract),destination=path.join(dir,'crlf-drift');
    const crlf=Buffer.from(String(verifierBytes).replace(/\n/g,'\r\n'));
@@ -208,7 +226,7 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    assert.deepEqual(await readdir(path.join(authority,'approvals')),[]);
    assert.deepEqual(await readdir(path.join(authority,'proof')),[]);
   });
-  await t.test('signed held amendment stages, registers and passes exact native readiness; incompatible schema and drift fail closed',async()=>{
+  await t.test('signed held amendment stages, registers and passes exact native readiness; incompatible schema and drift fail closed',async t=>{
    const {validateReadinessReceipt,HELD_CONTINUATION_SCHEMA}=await import('./operational-readiness.js');
    const {readObjectiveBudget}=await import('./objective-budget.js');
    const parent=structuredClone(p);parent.batchId='held-parent';parent.approval.authorityRecord=parent.batchId;parent.approval.frozenDigest=frozenDigest(parent);
@@ -243,6 +261,44 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
    const complete={...state,phase:'COMPLETE',trancheIndex:2,attempts:{'PREP-ONE':1,'PREP-TWO':1},executionCount:2,
     accepted:parent.tranches.map(x=>({trancheId:x.id,runId:'fixture-'+x.id,workspaceId:'fixture',changeDigest:'d'.repeat(64),evidenceRefs:['fixture']}))};
    const completeHash=await put(parentPath,complete);
+   await t.test('one exhausted-parent successor admits exact bytes once, rejects drift and expanded authority',async()=>{
+    const one=structuredClone(child);
+    one.batchId='one-step-native-child';one.approval.authorityRecord=one.batchId;
+    one.maxExecutions=1;one.tranches=one.tranches.slice(0,1);
+    one.continuation!.parentStateSha256=completeHash;
+    Object.assign(one.objectiveBudget!.amendment!,{successorBatchId:one.batchId,parentStateSha256:completeHash,priorExecutions:2});
+    one.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
+    one.approval.frozenDigest=frozenDigest(one);
+    await save('draft-plan.json',one);
+    const stagedOne=path.join(dir,'one-step-staged');
+    const result=await stageNativePreparation(input,stagedOne,authority);
+    assert.equal(result.status,'STAGED_NOT_REGISTERED');assert.equal(result.executionAuthorized,false);
+    const ledger=await readObjectiveBudget(one,authority);
+    assert.equal(ledger.priorExecutions,2);assert.equal(ledger.remaining,1);
+    const deny=(change:(v:BatchPlan)=>void)=>{
+     const bad=structuredClone(one);change(bad);bad.approval.frozenDigest=frozenDigest(bad);
+     assert.throws(()=>assertPlan(bad),/INVALID_BATCH_LENGTH|OBJECTIVE_BUDGET_AMENDMENT_INVALID/);
+    };
+    deny(v=>{v.tranches=[];});deny(v=>{v.tranches.push(child.tranches[1]);});
+    deny(v=>{v.maxExecutions=2;});deny(v=>{v.tranches[0].maxAttempts=2;});
+    deny(v=>{delete v.objectiveBudget!.amendment;});deny(v=>{v.maxProviderSpendUsd=1;});
+    deny(v=>{v.objectiveBudget!.amendment!.priorExecutions=1;});
+    deny(v=>{v.objectiveBudget!.amendment!.schema='GACM_OBJECTIVE_BUDGET_AMENDMENT_V2';});
+    deny(v=>{v.objectiveBudget!.maxTotalExecutions=7;Object.assign(v.objectiveBudget!.amendment!,{newCeiling:7,previousCeiling:6,priorExecutions:6});});
+    for(const drift of [verifierBytes.replace(/\n/g,'\r\n'),verifierBytes.replace('fixture','Fixture')]){
+     const file=path.join(workspace,'check.mjs'),rejected=path.join(dir,'single-drift');
+     try{
+      await writeFile(file,drift);
+      const changed=structuredClone(one);changed.existingWorkspace!.initialCandidateDigest=(await snapshot(workspace,startSha)).digest;
+      changed.approval.frozenDigest=frozenDigest(changed);await save('draft-plan.json',changed);
+      await assert.rejects(stageNativePreparation(input,rejected,authority),/TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT/);
+      assert.ok(!(await readdir(dir)).includes('single-drift'));
+      assert.equal(await readFile(file,'utf8'),drift);
+     }finally{await writeFile(file,verifierBytes);}
+    }
+    assert.equal(h(await readFile(parentPath)),completeHash);
+    assert.deepEqual(await readdir(path.join(authority,'approvals')),[parent.batchId+'.json']);
+   });
    const successor=structuredClone(child);successor.batchId='two-step-native-child';successor.approval.authorityRecord=successor.batchId;
    successor.continuation!.parentStateSha256=completeHash;successor.tranches[1]!.forbiddenPaths=['**'];successor.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
    successor.objectiveBudget!.maxTotalExecutions=4;successor.objectiveBudget!.amendment={...successor.objectiveBudget!.amendment!,schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V2',successorBatchId:successor.batchId,parentStateSha256:completeHash,previousCeiling:2,newCeiling:4,priorExecutions:2};

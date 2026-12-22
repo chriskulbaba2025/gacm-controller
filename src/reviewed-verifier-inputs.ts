@@ -20,7 +20,7 @@ export function reviewedCheckForPlan(plan:{reviewedVerifierInputs?:Record<string
  const entry=plan.reviewedVerifierInputs?.[trancheId+':'+c.id];
  return entry?{...c,inputFiles:[...entry.inputFiles],reviewedInputs:entry.reviewedInputs}:c as ReviewedCheck;
 }
-export async function assertReviewedTransitiveInputs(root:string,startSha:string,c:ReviewedCheck){
+export async function assertReviewedTransitiveInputs(root:string,startSha:string,c:ReviewedCheck,exactBytes=true){
  const m=c.reviewedInputs;
  if(!m||m.schema!=='GACM_REVIEWED_TRANSITIVE_VERIFIER_INPUTS_V1'||!Array.isArray(m.verifierFiles)||!Array.isArray(m.productInputs))throw Error('TRANSITIVE_VERIFIER_MANIFEST_REQUIRED:'+c.id);
  const inlineAssertion=m.assertionMode==='FROZEN_INLINE'&&c.executable==='node'&&c.args[0]==='-e'&&typeof c.args[1]==='string'&&m.assertionSha256===sha(Buffer.from(c.args[1]));
@@ -34,8 +34,8 @@ export async function assertReviewedTransitiveInputs(root:string,startSha:string
   for(const part of f.path.split('/')){p=path.join(p,part);const st=await lstat(p);if(st.isSymbolicLink()||!same(await realpath(p),p))throw Error('TRANSITIVE_VERIFIER_INPUT_LINK_DENIED:'+c.id+':'+f.path);}
   const st=await lstat(p);if(!st.isFile()||st.size>64*1024*1024)throw Error('TRANSITIVE_VERIFIER_INPUT_TYPE_DENIED:'+c.id+':'+f.path);
   const baseline=f.baselinePath?await readPinnedBaseline(f.baselinePath,f.sha256):await gitBaselineBytes(root,startSha,f.path);
-  if(!baseline||sha(baseline)!==f.sha256)throw Error('TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT:'+c.id+':'+f.path);
-  // The candidate may modify a verifier input only when the existing frozen-control
+  if(!baseline||sha(baseline)!==f.sha256||(exactBytes&&!baseline.equals(await readFile(p))))throw Error('TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT:'+c.id+':'+f.path);
+  // Multi-tranche plans retain their existing frozen-control policy. That
   // gate can restore this exact baseline. Scan the reviewed baseline closure here.
   contents.set(f.path,baseline);
  }

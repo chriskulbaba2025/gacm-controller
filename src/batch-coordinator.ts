@@ -3,6 +3,7 @@
  * The existing controller supplies authenticated approval, same-worktree
  * execution, independent verification and deterministic scope checks.
  */
+import {assertObjectiveBudget} from './objective-budget.js';
 import { createHash } from 'node:crypto';
 import {UNTIL_OUTCOME,batchDeadlineMs,validDuration,type BatchDuration} from './execution-timing.js';
 import type {ContextBinding} from './context-integrity.js';
@@ -227,8 +228,21 @@ export function assertPlan(plan:BatchPlan):void {
   }else if(plan.maxSessionDurationSeconds!==undefined&&(!Number.isSafeInteger(plan.maxSessionDurationSeconds)||
        plan.maxSessionDurationSeconds<1||plan.maxSessionDurationSeconds>3600||plan.maxSessionDurationSeconds>plan.maxDurationSeconds))
     throw Error('INVALID_BATCH_BOUNDS');
-  if(!Array.isArray(plan.tranches)||plan.tranches.length<2||plan.tranches.length>plan.maxExecutions)
+  if(!Array.isArray(plan.tranches)||plan.tranches.length<1||plan.tranches.length>plan.maxExecutions)
     throw Error('INVALID_BATCH_LENGTH');
+  if(plan.tranches.length===1){
+    // A single slot is only for a successor of an exhausted signed budget.
+    const a=plan.objectiveBudget?.amendment;
+    if(plan.maxExecutions!==1||plan.tranches[0]?.maxAttempts!==1||
+       a?.schema!=='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'||a.priorExecutions!==a.previousCeiling||
+       a.newCeiling>6||!plan.projectAttachmentDigest||!plan.existingWorkspace||
+       plan.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1'||
+       plan.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1'||
+       plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||
+       plan.executionKind!==undefined||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined)
+      throw Error('INVALID_BATCH_LENGTH');
+    assertObjectiveBudget(plan);
+  }
   if(!plan.approval||!plan.approval.authorityRecord||!plan.approval.approverId||
       plan.approval.frozenDigest!==frozenDigest(plan))throw Error('INVALID_FROZEN_APPROVAL_DIGEST');
   // The first shared-execution version is deliberately read-only and zero incremental spend.

@@ -524,7 +524,7 @@ export class LiveAdapters implements BatchAdapters{
   // Catch known deterministic verifier integrity failures before consuming a builder attempt.
   const verifierCandidate=await snapshot(this.worktree,p.startSha);
   for(const t of p.tranches){const contract=await this.contract(t);await verifyExternalInputs(contract.checks);
-   for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,p.startSha,c);await assertVerifierIntegrityAdmission(c,verifierCandidate.names,{root:this.worktree,startSha:p.startSha});}}
+   for(const c of contract.checks){if(p.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,p.startSha,c,p.tranches.length===1);await assertVerifierIntegrityAdmission(c,verifierCandidate.names,{root:this.worktree,startSha:p.startSha});}}
   await validateContextSources(p,s,this.worktree);
   if(nativeExecutorContextArgs(p).length){
    const bundle=await resolveBuilderAuthorityContext(authority.commit,async endpoint=>{
@@ -935,7 +935,7 @@ export class LiveAdapters implements BatchAdapters{
     if(reusedRef&&!controlled){refs.push(reusedRef);continue;}
    await this.assertStandingCurrent(this.plan);
    if(this.plan.verifierInputPolicy)await assertDeclaredNpmInputs(this.worktree,c);
-   if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,this.plan.startSha,c);
+   if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(this.worktree,this.plan.startSha,c,this.plan.tranches.length===1);
    if(this.plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'){
     try{const isolated=await this.isolatedIdentityCheck(t,c,async()=>{
       const a=await readCanonicalAuthority(this.authorityPath),signed=await verifyBatchApproval(this.plan,frozenDigest(this.plan),this.batchStartedAt);
@@ -1158,7 +1158,7 @@ export async function assertLaunchVerifierIntegrity(p:BatchPlan,contractRoot:str
   const contract=JSON.parse(await readFile(path.join(contractRoot,t.id+'.json'),'utf8')) as CheckContract;
   checkContract(contract);if(sha(canonical(contract))!==t.verificationContractDigest)throw Error('CHECK_CONTRACT_DRIFT');
   await verifyExternalInputs(contract.checks);
-  for(const raw of contract.checks){const c=reviewedCheckForPlan(p,t.id,raw);if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(workspace,p.startSha,c);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
+  for(const raw of contract.checks){const c=reviewedCheckForPlan(p,t.id,raw);if(p.verifierInputPolicy)await assertDeclaredNpmInputs(workspace,c);if(p.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1')await assertReviewedTransitiveInputs(workspace,p.startSha,c,p.tranches.length===1);await assertVerifierIntegrityAdmission(c,before.names,{root:workspace,startSha:p.startSha});}
  }
  if((await snapshot(workspace,p.startSha)).digest!==before.digest)throw Error('LAUNCH_VERIFIER_INTEGRITY_CANDIDATE_DRIFT');
 }
