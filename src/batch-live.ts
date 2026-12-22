@@ -1068,6 +1068,18 @@ export class LiveAdapters implements BatchAdapters{
   const contract=this.contracts.get(t.id)||await this.contract(t);
   return Object.fromEntries([[t.id,'PASS'],...contract.checks.map(c=>[c.id,'PASS'])]);
  }
+ async verifyPreserved(p:BatchPlan,s:BatchState,expected:string){
+  const t=p.tranches[0];
+  if(this.control(t))throw Error('PRESERVED_BASELINE_CONTROL_REQUIRED');
+  const b=await bindPreserved(p,s,expected,this.proof,await snapshot(this.worktree,p.startSha));
+  const current=await loadBoundBatchState(p.project,p.batchId);
+  if(!current)throw Error('PRESERVED_STATE_MISSING');
+  eligiblePreserved(p,current,expected);
+  await claimPreserved(b);
+  const result=await this.resumeVerification(p,t,b.receipt);
+  if(!result.evidenceRefs?.length)throw Error('PRESERVED_INDEPENDENT_PROOF_REQUIRED');
+  return {...result,evidenceRefs:[...result.evidenceRefs,b.ref]};
+ }
  async resumeVerification(p:BatchPlan,t:FrozenTranche,r:ExecutionReceipt){
   await this.identity();await this.assertStandingCurrent(p);
   if(!safeId.test(r.runId)&&!/^[A-Za-z0-9._-]{1,400}$/.test(r.runId))throw Error('RECOVERY_EXECUTION_IDENTITY_INVALID');
@@ -1291,7 +1303,8 @@ export async function qualifyStandingLaunch(p:BatchPlan,root:string){
 }
 
 /** Caller uses signed batch approval; default no approval directory/key => HOLD. */
-export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean;confirmRecovery?:string;onProgress?:(event:import("./batch-coordinator.js").BatchProgress)=>void}={}):Promise<BatchState>{
+import {bindPreserved,claimPreserved,eligiblePreserved} from './preserved-verification.js';
+export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown,options:{freshOnly?:boolean;confirmRecovery?:string;verifyPreserved?:string;onProgress?:(event:import("./batch-coordinator.js").BatchProgress)=>void}={}):Promise<BatchState>{
  assertPlan(plan);
  const cfg=batchProjectConfig(plan.project,plan);
  assertAuthorizedExpenditure(plan.maxProviderSpendUsd);
@@ -1311,6 +1324,11 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
  try{
   // Fresh native dispatch must have executable launch admission before product proof or a ticket is consumed.
   const prior=await loadBoundBatchState(plan.project,plan.batchId);
+  if(options.verifyPreserved!==undefined){
+   if(!prior||options.confirmRecovery!==undefined||options.freshOnly||dispatchAssertion!==undefined)
+     throw Error('PRESERVED_EXPLICIT_REQUEST_REQUIRED');
+   eligiblePreserved(plan,prior,options.verifyPreserved);
+  }
   if(prior&&prior.frozenDigest!==frozenDigest(plan))throw Error('BATCH_IDENTITY_OR_CONTRACT_DRIFT');
   if(!prior&&await proofPathExists(proof))throw Error('EXISTING_BATCH_PROOF_WITHOUT_STATE_HOLD');
   const digest=frozenDigest(plan);
@@ -1345,7 +1363,7 @@ export async function runApprovedBatch(plan:BatchPlan,dispatchAssertion?:unknown
   if(current===null)await writeFile(planFile,body,{flag:'wx'});
   const authorityPath=storage?.authority||process.env.GACM_CANONICAL_AUTHORITY_FILE||path.join(root,'BATCH-04-CANONICAL-AUTHORITY-SNAPSHOT.md');
   const adapter=new LiveAdapters(plan,proof,storage?.contracts||process.env.GACM_BATCH_CONTRACT_DIR||'',authorityPath);
-  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery,initialStartedAt});}
+  try{return await new BatchCoordinator(adapter,new JsonBatchStateStore(stateDirectory),undefined,options.onProgress).run(plan,{confirmRecovery:options.confirmRecovery,verifyPreserved:options.verifyPreserved,initialStartedAt});}
   finally{await adapter.closeDependencyCache();}
  }finally{await release();}
 }
