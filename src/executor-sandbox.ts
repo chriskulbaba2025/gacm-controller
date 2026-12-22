@@ -13,7 +13,7 @@
  */
 
 import {probeCheckInputs,type ExternalInput,type ReadReport} from './check-inputs.js';
-export type SandboxPlanShape={businessDispatch?:string};
+export type SandboxPlanShape={businessDispatch?:string;objectiveBudget?:{amendment?:{schema?:string}};tranches?:ReadonlyArray<{id:string}>};
 
 /** Single source of truth for the executor's Windows sandbox overrides.
  * Owner decision 2026-12-17: elevated. Proven on the host with `codex sandbox`: piped child
@@ -24,8 +24,11 @@ export function executorSandboxConfigArgs(_p?:SandboxPlanShape):string[]{
  return ['-c','windows.sandbox="elevated"','-c','sandbox_workspace_write.network_access=false'];
 }
 /** `codex exec --sandbox <mode>` for this plan. Read-only pilots never write or test. */
-export function executorSandboxMode(p:SandboxPlanShape):'read-only'|'workspace-write'{
- return p.businessDispatch==='BUSINESS_MCP_V1'?'read-only':'workspace-write';
+export function executorSandboxMode(p:SandboxPlanShape,t?:{id:string}):'read-only'|'workspace-write'{
+ if(p.businessDispatch==='BUSINESS_MCP_V1')return 'read-only';
+ if(p.objectiveBudget?.amendment?.schema==='GACM_OBJECTIVE_BUDGET_AMENDMENT_V2'&&
+    t&&p.tranches?.length===2&&p.tranches[1]?.id===t.id)return 'read-only';
+ return 'workspace-write';
 }
 
 export type ProbeRun={code:number;stdout:string;stderr:string;termination?:'TIMEOUT'|'SIGNAL'|'SPAWN_ERROR'};
