@@ -235,7 +235,9 @@ export function assertPlan(plan:BatchPlan):void {
     const a=plan.objectiveBudget?.amendment;
     if(plan.maxExecutions!==1||plan.tranches[0]?.maxAttempts!==1||
        a?.schema!=='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'||a.priorExecutions!==a.previousCeiling||
-       a.newCeiling>6||!plan.projectAttachmentDigest||!plan.existingWorkspace||
+       plan.reviewedVerifierInputs!==undefined||a.newCeiling>6||
+       (a.newCeiling===6&&(!Array.isArray(plan.tranches[0]?.forbiddenPaths)||!plan.tranches[0].forbiddenPaths.includes('**')))||
+       !plan.projectAttachmentDigest||!plan.existingWorkspace||
        plan.preparationProtocol!=='GACM_CANONICAL_PREPARATION_V1'||
        plan.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1'||
        plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||

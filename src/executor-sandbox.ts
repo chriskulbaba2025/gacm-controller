@@ -13,7 +13,7 @@
  */
 
 import {probeCheckInputs,type ExternalInput,type ReadReport} from './check-inputs.js';
-export type SandboxPlanShape={businessDispatch?:string;objectiveBudget?:{amendment?:{schema?:string}};tranches?:ReadonlyArray<{id:string}>};
+export type SandboxPlanShape={businessDispatch?:string;objectiveBudget?:{amendment?:{schema?:string}};tranches?:ReadonlyArray<{id:string;forbiddenPaths?:readonly string[]}>};
 
 /** Single source of truth for the executor's Windows sandbox overrides.
  * Owner decision 2026-12-17: elevated. Proven on the host with `codex sandbox`: piped child
@@ -26,6 +26,8 @@ export function executorSandboxConfigArgs(_p?:SandboxPlanShape):string[]{
 /** `codex exec --sandbox <mode>` for this plan. Read-only pilots never write or test. */
 export function executorSandboxMode(p:SandboxPlanShape,t?:{id:string}):'read-only'|'workspace-write'{
  if(p.businessDispatch==='BUSINESS_MCP_V1')return 'read-only';
+ if(p.objectiveBudget?.amendment?.schema==='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1'&&
+    p.tranches?.length===1&&p.tranches[0]?.forbiddenPaths?.includes('**'))return 'read-only';
  if(p.objectiveBudget?.amendment?.schema==='GACM_OBJECTIVE_BUDGET_AMENDMENT_V2'&&
     t&&p.tranches?.length===2&&p.tranches[1]?.id===t.id)return 'read-only';
  return 'workspace-write';

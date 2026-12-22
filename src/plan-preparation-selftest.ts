@@ -281,6 +281,16 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
     };
     deny(v=>{v.tranches=[];});deny(v=>{v.tranches.push(child.tranches[1]);});
     deny(v=>{v.maxExecutions=2;});deny(v=>{v.tranches[0].maxAttempts=2;});
+    // No plan-level replacement can shadow the contract before or after a builder runs.
+    const overlay=structuredClone(one);
+    overlay.reviewedVerifierInputs={'PREP-ONE:fixture':{inputFiles:['check.mjs','extra.mjs'],reviewedInputs:{
+     schema:'GACM_REVIEWED_TRANSITIVE_VERIFIER_INPUTS_V1',verifierFiles:[
+      {path:'check.mjs',sha256:h(verifierBytes),role:'ASSERTION'},
+      {path:'extra.mjs',sha256:h('original'),role:'RUNNER'}],productInputs:[]}}};
+    overlay.approval.frozenDigest=frozenDigest(overlay);
+    assert.throws(()=>assertPlan(overlay),/INVALID_BATCH_LENGTH/);
+    await save('draft-plan.json',overlay);
+    await assert.rejects(stageNativePreparation(input,path.join(dir,'overlay-rejected'),authority),/INVALID_BATCH_LENGTH/);
     deny(v=>{delete v.objectiveBudget!.amendment;});deny(v=>{v.maxProviderSpendUsd=1;});
     deny(v=>{v.objectiveBudget!.amendment!.priorExecutions=1;});
     deny(v=>{v.objectiveBudget!.amendment!.schema='GACM_OBJECTIVE_BUDGET_AMENDMENT_V2';});

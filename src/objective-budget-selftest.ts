@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash,generateKeyPairSync,sign} from 'node:crypto';
 import {mkdtemp,mkdir,readFile,writeFile,rm,realpath} from 'node:fs/promises';
-import {canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
+import {assertPlan,canonical,frozenDigest,type BatchPlan,type BatchState} from './batch-coordinator.js';
 import {objectiveFamilyId,readObjectiveBudget} from './objective-budget.js';
 import {sameProjectRemote} from './project-authority-registry.js';
 const h=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
@@ -194,6 +194,44 @@ test('exhausted family permits one repair and one read-only qualification withou
    assert.equal(executorSandboxMode(child),'workspace-write');
    const v1=structuredClone(child);v1.objectiveBudget!.amendment!.schema='GACM_OBJECTIVE_BUDGET_AMENDMENT_V1';
    assert.equal(executorSandboxMode(v1,v1.tranches[1]),'workspace-write');
+  });
+  await t.test('separate V1 successors consume exactly slots five and six on reconciled history',async()=>{
+   const {executorSandboxMode}=await import('./executor-sandbox.js');
+   const next=(prior:BatchPlan,statePath:string,stateHash:string)=>{
+    const n=prior.objectiveBudget!.maxTotalExecutions,id='slot-'+(n+1);
+    const x=structuredClone(child);x.batchId=id;x.approval.authorityRecord=id;
+    x.maxExecutions=1;x.tranches=[structuredClone(child.tranches[n===4?0:1])];
+    x.governanceCommit='a'.repeat(40);x.governanceDigest='b'.repeat(64);
+    x.existingWorkspace={workspacePath:root,executionBranch:'fixture',bindingSha256:'a'.repeat(64),initialCandidateDigest:'d'.repeat(64)};
+    x.continuation={schema:'GACM_HELD_BATCH_CONTINUATION_V1',parentStatePath:statePath,parentStateSha256:stateHash};
+    x.objectiveBudget={schema:'GACM_OBJECTIVE_BUDGET_V1',familyId:objectiveFamilyId(x),maxTotalExecutions:n+1,
+     priorBatchIds:[...prior.objectiveBudget!.priorBatchIds,prior.batchId],
+     amendment:{schema:'GACM_OBJECTIVE_BUDGET_AMENDMENT_V1',familyId:objectiveFamilyId(x),successorBatchId:id,parentBatchId:prior.batchId,
+      parentFrozenDigest:frozenDigest(prior),parentStateSha256:stateHash,previousCeiling:n,newCeiling:n+1,priorExecutions:n}};
+    return freeze(x);
+   };
+   const five=next(parent,file,digest);assertPlan(five);
+   assert.equal(executorSandboxMode(five,five.tranches[0]),'workspace-write');
+   assert.equal((await readObjectiveBudget(five,root)).remaining,1);
+   const base5=path.join(root,'proof','BATCH-'+five.batchId),file5=path.join(base5,'state',five.batchId+'.json');
+   const state5={...state,batchId:five.batchId,frozenDigest:frozenDigest(five),trancheIndex:1,attempts:{ONE:1},familyAttempts:{},executionCount:1,accepted:state.accepted.slice(0,1)};
+   const hash5=h(Buffer.from(JSON.stringify(state5))),six=next(five,file5,hash5);
+   await assert.rejects(readObjectiveBudget(six,root),/ENOENT/);
+   await mkdir(path.dirname(file5),{recursive:true});
+   await writeFile(path.join(root,'plans',five.batchId+'.json'),JSON.stringify(five));
+   await writeFile(path.join(base5,'frozen-plan.json'),JSON.stringify(five));
+   await writeFile(file5,JSON.stringify(state5));
+   await assert.rejects(readObjectiveBudget(six,root),/OBJECTIVE_AMENDMENT_PARENT_APPROVAL_INVALID/);
+   const a5={...approval,batchId:five.batchId,authorityId:five.batchId,frozenDigest:frozenDigest(five)};
+   await writeFile(path.join(root,'approvals',five.batchId+'.json'),JSON.stringify({...a5,signature:sign(null,Buffer.from(canonical(a5)),key.privateKey).toString('base64')}));
+   assertPlan(six);assert.equal(executorSandboxMode(six,six.tranches[0]),'read-only');
+   const writable=structuredClone(six);writable.tranches[0].forbiddenPaths=[];
+   assert.throws(()=>assertPlan(freeze(writable)),/INVALID_BATCH_LENGTH/);
+   const ledger=await readObjectiveBudget(six,root);
+   assert.equal(ledger.priorExecutions,5);assert.equal(ledger.remaining,1);
+   assert.equal((await readObjectiveBudget(six,root,1)).remaining,0);
+   assert.throws(()=>assertPlan(next(six,file5,hash5)),/INVALID_BATCH_LENGTH/);
+   assert.equal(h(await readFile(file)),digest);assert.equal(h(await readFile(file5)),hash5);
   });
  }finally{await rm(root,{recursive:true,force:true});}
 });
