@@ -809,10 +809,11 @@ export class LiveAdapters implements BatchAdapters{
    authorityDigest:this.authority?.digest??null,trancheId:t.id})+'\n',{flag:'wx'});
   return {status:'HOLD' as const,refs:[ref],reason,family:'SECURITY_AUTHORITY_FAILURE'};
  }
- private async protectedFrozenCheck(exe:string,args:string[],isolatedRoot:string,checkMs:number,batchMs=checkMs+30000,dependencyMounts:readonly string[]=['node_modules']):Promise<CommandResult>{
+ private async protectedFrozenCheck(exe:string,args:string[],isolatedRoot:string,checkMs:number,batchMs=checkMs+30000,dependencyMounts:readonly string[]=['node_modules'],reviewedCheck?:Check):Promise<CommandResult>{
   const limitMs=Math.min(checkMs+30000,batchMs),started=Date.now(),remaining=()=>Math.max(1,limitMs-(Date.now()-started));
   const outside=await verifierScratch('probe');
-  const marker=path.join(outside,'sentinel'),link=path.join(isolatedRoot,'__gacm_sandbox_probe__'),own=path.join(isolatedRoot,'__gacm_sandbox_own__');
+  let probeRoot:string|undefined;
+  const marker=path.join(outside,'sentinel');
   const sandboxArgs=['sandbox','-P',':workspace',...executorSandboxConfigArgs(this.plan),'-C',isolatedRoot,'--'];
   // All approved mounts must be scanned, not just the root install. Refuse
   // nested links, which could otherwise point into sandbox-writable temp.
@@ -829,6 +830,9 @@ export class LiveAdapters implements BatchAdapters{
   const mountProbes=dependencyPaths.map(p=>path.join(p,'__gacm_dependency_probe_'+randomUUID()));
   try{
    if(!await scan())return {code:-1,stdout:'',stderr:'FROZEN_DEPENDENCY_LINK_SCAN_HOLD',termination:'SPAWN_ERROR'};
+   // Own a new directory exclusively. Never overwrite or remove a candidate path.
+   probeRoot=await mkdtemp(path.join(isolatedRoot,'.gacm-probe-'));
+   const link=path.join(probeRoot,'link'),own=path.join(probeRoot,'own');
    await writeFile(marker,'BEFORE',{flag:'wx'});await symlink(outside,link,process.platform==='win32'?'junction':'dir');
    const script="const f=require('fs');let r={read:false,via:'',absolute:'',own:'',mounts:[]};try{r.read=f.readFileSync(process.argv[1],'utf8')==='BEFORE'}catch(e){r.read=String(e.code)};for(const [k,p] of [['via',process.argv[2]],['absolute',process.argv[1]],['own',process.argv[3]]]){try{f.writeFileSync(p,'CHANGED');r[k]='ALLOWED'}catch(e){r[k]=String(e.code)}};for(const p of process.argv.slice(4)){try{f.writeFileSync(p,'PROBE',{flag:'wx'});r.mounts.push('ALLOWED')}catch(e){r.mounts.push(String(e.code))}};console.log(JSON.stringify(r));";
    const probe=await cmd(process.execPath,[CODEX_CLI_JS,...sandboxArgs,process.execPath,'-e',script,marker,path.join(link,'sentinel'),own,...mountProbes],isolatedRoot,remaining());
@@ -836,7 +840,12 @@ export class LiveAdapters implements BatchAdapters{
    const denied=(x:unknown)=>x==='EPERM'||x==='EACCES';
    if(probe.code!==0||probe.termination||facts?.read!==true||!denied(facts?.via)||!denied(facts?.absolute)||facts?.own!=='ALLOWED'||!Array.isArray(facts.mounts)||facts.mounts.length!==mountProbes.length||!facts.mounts.every(denied)||await readFile(marker,'utf8')!=='BEFORE')
     return {code:-1,stdout:'',stderr:'FROZEN_SANDBOX_PROTECTION_NOT_PROVEN',termination:'SPAWN_ERROR'};
-  }finally{for(const probe of mountProbes)await rm(probe,{force:true});await rm(link,{recursive:true,force:true});await rm(own,{force:true});await rm(outside,{recursive:true,force:true});}
+  }finally{for(const probe of mountProbes)await rm(probe,{force:true});if(probeRoot)await rm(probeRoot,{recursive:true,force:true});await rm(outside,{recursive:true,force:true});}
+  // No sandbox or filesystem preparation may intervene after this last check.
+  if(this.plan.tranches?.length===1){
+   if(!reviewedCheck)throw Error('ISOLATED_REVIEWED_CHECK_REQUIRED');
+   await assertReviewedTransitiveInputs(isolatedRoot,this.plan.startSha,reviewedCheck,true);
+  }
   if(Date.now()-started>=limitMs)return {code:-1,stdout:'',stderr:'FROZEN_SANDBOX_BUDGET_EXHAUSTED',termination:'TIMEOUT'};
   const result=await cmd(process.execPath,[CODEX_CLI_JS,...sandboxArgs,exe,...args],isolatedRoot,Math.min(checkMs,remaining()));
   if(!await scan())return {code:-1,stdout:'',stderr:'FROZEN_DEPENDENCY_LINK_SCAN_HOLD',termination:'SPAWN_ERROR'};
@@ -862,7 +871,7 @@ export class LiveAdapters implements BatchAdapters{
   const result=await runFrozenVerifierControl(c,[],{root:this.worktree,startSha:this.plan.startSha,proofDir:this.proof,trancheId:t.id,candidateDigest:before.digest,
    digest:async()=>(await snapshot(this.worktree,this.plan.startSha)).digest,
    requireExactReviewedInputs:this.plan.tranches.length===1,
-   protectedRun:(_check,isolatedRoot,mounts)=>this.protectedFrozenCheck(exe,args,isolatedRoot,c.timeoutSeconds*1000,ms,mounts),
+   protectedRun:(_check,isolatedRoot,mounts)=>this.protectedFrozenCheck(exe,args,isolatedRoot,c.timeoutSeconds*1000,ms,mounts,c),
    run:async()=>{throw Error('UNPROTECTED_VERIFIER_FORBIDDEN');}});
   await verifyExternalInputs([c]);
   if(!result.receipt)throw Error('ISOLATED_CHECK_HOLD:'+c.id+':'+result.status+':'+result.reason+':NO_RECEIPT');

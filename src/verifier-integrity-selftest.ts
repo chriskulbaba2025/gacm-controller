@@ -389,24 +389,41 @@ test('Windows protected frozen verifier cannot write through dependency junction
   git(root,'init','-q');git(root,'config','user.email','h@local');git(root,'config','user.name','h');git(root,'config','core.autocrlf','false');
   await mkdir(path.join(root,'src'));await mkdir(path.join(root,'node_modules','fixture'),{recursive:true});
   await writeFile(path.join(root,'.gitignore'),'node_modules/\n');await writeFile(path.join(root,'node_modules','fixture','sentinel.txt'),'BEFORE');
-  const script="const f=require('fs'),p=require('path');const q=p.join(process.cwd(),'node_modules','fixture','sentinel.txt');if(f.readFileSync(q,'utf8')!=='BEFORE')process.exit(2);try{f.writeFileSync(q,'CHANGED');process.exit(3)}catch(e){if(!['EPERM','EACCES'].includes(e.code))process.exit(4)};";
+  const reserved=['__gacm_sandbox_own__','__gacm_sandbox_probe__'];
+  for(const name of reserved)await writeFile(path.join(root,name),'PRESERVE');
+  const script="const f=require('fs'),p=require('path');for(const name of "+JSON.stringify(reserved)+"){if(f.readFileSync(name,'utf8')!=='PRESERVE')process.exit(5)};const q=p.join(process.cwd(),'node_modules','fixture','sentinel.txt');if(f.readFileSync(q,'utf8')!=='BEFORE')process.exit(2);try{f.writeFileSync(q,'CHANGED');process.exit(3)}catch(e){if(!['EPERM','EACCES'].includes(e.code))process.exit(4)};";
   const target=path.join(root,'src','check.cjs');await writeFile(target,script);git(root,'add','-A');git(root,'commit','-q','-m','base');const startSha=git(root,'rev-parse','HEAD');await writeFile(target,script+'\n// modified\n');
   const candidateDigest=(await snapshot(root,startSha)).digest;
-  const adapter=new LiveAdapters({} as any,proof,'','') as any;
-  const result=await runFrozenVerifierControl({id:'protect',executable:'node',args:['src/check.cjs'],timeoutSeconds:90},['src/check.cjs'],{
+  const adapter=new LiveAdapters({tranches:[{id:'T1'}],startSha} as any,proof,'','') as any;
+  const hashOf=(s:string)=>createHash('sha256').update(s).digest('hex');
+  const reviewed={id:'protect',executable:'node',args:['src/check.cjs'],timeoutSeconds:90,inputFiles:['src/check.cjs',...reserved],
+   reviewedInputs:{schema:'GACM_REVIEWED_TRANSITIVE_VERIFIER_INPUTS_V1',productInputs:[],verifierFiles:[
+    {path:'src/check.cjs',role:'ASSERTION',sha256:hashOf(script)},
+    ...reserved.map(name=>({path:name,role:'FIXTURE',sha256:hashOf('PRESERVE')}))]}};
+  const legacyAdapter=new LiveAdapters({} as any,proof,'','') as any;
+  const result=await runFrozenVerifierControl(reviewed,['src/check.cjs'],{requireExactReviewedInputs:true,
    root,startSha,proofDir:proof,trancheId:'T1',candidateDigest,digest:async()=>(await snapshot(root,startSha)).digest,
    run:async()=>{throw Error('unprotected runner must not execute')},
    protectedRun:async(_c,isolated)=>{
     assert.equal(path.dirname(path.dirname(isolated)),path.join(process.env.LOCALAPPDATA!,'OmnipresenceCharter','frozen'));
-    return adapter.protectedFrozenCheck(process.execPath,['src/check.cjs'],isolated,90000);
+    return adapter.protectedFrozenCheck(process.execPath,['src/check.cjs'],isolated,90000,120000,['node_modules'],reviewed);
    }
   });
   assert.equal(result.status,'PASS',result.reason);assert.equal(await readFile(path.join(root,'node_modules','fixture','sentinel.txt'),'utf8'),'BEFORE');
+  for(const name of reserved)assert.equal(await readFile(path.join(root,name),'utf8'),'PRESERVE');
+  // Pass a different pin only to the final protected boundary. No child can run.
+  const stale=structuredClone(reviewed);stale.reviewedInputs.verifierFiles[1].sha256=hashOf('STALE');
+  const denied=await runFrozenVerifierControl(reviewed,['src/check.cjs'],{requireExactReviewedInputs:true,
+   root,startSha,proofDir:proof,trancheId:'T1',candidateDigest,digest:async()=>(await snapshot(root,startSha)).digest,
+   run:async()=>{throw Error('unprotected runner must not execute')},
+   protectedRun:async(_c,isolated)=>adapter.protectedFrozenCheck(process.execPath,['src/check.cjs'],isolated,90000,120000,['node_modules'],stale)});
+  assert.equal(denied.status,'NOT_RUNNABLE');assert.ok(denied.receipt);
+  assert.match(JSON.parse(await readFile(denied.receipt!,'utf8')).stderr,/TRANSITIVE_VERIFIER_INPUT_BASELINE_DRIFT/);
   // Exercise a real native sandbox child timeout, not a caller-assigned termination.
   const timeoutCheck={id:'native-timeout',executable:'node',args:['-e','setTimeout(()=>{},10000)'],timeoutSeconds:1};
   const timed=await runFrozenVerifierControl(timeoutCheck,[],{root,startSha,proofDir:proof,trancheId:'T2',candidateDigest,digest:async()=>(await snapshot(root,startSha)).digest,
    run:async()=>{throw Error('unprotected runner must not execute')},
-   protectedRun:async(_c,isolated)=>adapter.protectedFrozenCheck(process.execPath,timeoutCheck.args,isolated,1000,90000)});
+   protectedRun:async(_c,isolated)=>legacyAdapter.protectedFrozenCheck(process.execPath,timeoutCheck.args,isolated,1000,90000)});
   assert.equal(timed.status,'NOT_RUNNABLE',timed.reason);assert.ok(timed.receipt);
   const receipt=JSON.parse(await readFile(timed.receipt!,'utf8'));
   assert.equal(receipt.termination,'TIMEOUT');
@@ -418,6 +435,6 @@ test('Windows protected frozen verifier cannot write through dependency junction
   assert.equal(verifiedFrozenVerifierRecovery({...receipt,dependencyChanged:true},expected),null);
   assert.equal(verifiedFrozenVerifierRecovery({...receipt,termination:'SPAWN_ERROR'},expected),null);
   assert.equal(verifiedFrozenVerifierRecovery({...receipt,stderr:'FROZEN_SANDBOX_BUDGET_EXHAUSTED'},expected),null);
-  await adapter.closeDependencyCache();
+  await adapter.closeDependencyCache();await legacyAdapter.closeDependencyCache();
  }finally{await rm(root,{recursive:true,force:true});await rm(proof,{recursive:true,force:true});}
 });
