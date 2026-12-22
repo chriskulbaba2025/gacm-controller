@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import {BatchCoordinator,JsonBatchStateStore,frozenDigest,assertPlan,type BatchPlan,type BatchAdapters,type Candidate} from './batch-coordinator.js';
-import {assertExecutorPolicy,executorForAttempt,possibleExecutorsForAttempt,isPolicyExecutor,verificationFailIsModelFixable,
+import {assertExecutorPolicy,executorForAttempt,possibleExecutorsForAttempt,isPolicyExecutor,preparedExecutorPolicy,describeExecutors,verificationFailIsModelFixable,
  parseCodexModelCatalog,evaluateModelAvailability,type ExecutorPolicy} from './executor-policy.js';
 
 const START={model:'gpt-5.6-luna',reasoningEffort:'medium'},UP={model:'gpt-6.1-terra',reasoningEffort:'high'};
@@ -123,6 +123,21 @@ test('non-default executors keep the restricted scope (no controller repos, zero
  assert.throws(()=>assertPlan(plan(POLICY,{repository:'https://github.com/chriskulbaba2025/gacm-controller.git'})),/UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE/);
  assert.throws(()=>assertPlan(plan({...POLICY,escalateTo:{model:'gpt-5.6-terra',reasoningEffort:'medium'}},{readinessProtocol:undefined})),/UNAUTHORIZED_TERRA_SCOPE/);
  assert.throws(()=>assertPlan(plan(POLICY,{maxProviderSpendUsd:1})),/UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE/);
+});
+
+test('prepared default: Sol starts, Astra gets at most two attempts, then the owner is asked',async()=>{
+ const policy=preparedExecutorPolicy([3,3]),p=plan(policy,policy.start),used:string[]=[];
+ const s=await new BatchCoordinator(adapters([{status:'FAIL'},{status:'FAIL'},{status:'FAIL'}],used),await store()).run(p);
+ assert.equal(s.phase,'HOLD');assert.equal(s.reason,'TRANCHE_REPAIR_BOUND_EXHAUSTED');
+ assert.deepEqual(used,['T1:1:gpt-6.2-sol/medium','T1:2:gpt-6.3-astra/medium','T1:3:gpt-6.3-astra/medium']);
+ assert.equal(preparedExecutorPolicy([1,1]).escalateTo,undefined);
+ assert.ok(preparedExecutorPolicy([1,2]).escalateTo);
+});
+
+test('the signing text names the escalation model and leaves single-model plans unchanged',()=>{
+ const policy=preparedExecutorPolicy([3]);
+ assert.equal(describeExecutors(plan(policy,policy.start)),'model gpt-6.2-sol, effort medium, moving to model gpt-6.3-astra, effort medium after 1 failed independent check(s) in a tranche');
+ assert.equal(describeExecutors(plan()),'model gpt-5.6-luna, effort medium');
 });
 
 test('selection helpers',()=>{

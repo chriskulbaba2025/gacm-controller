@@ -52,6 +52,8 @@ test('real adapter runs signed 3-tranche local Git batch, failed audit then repa
  // Simulated catalog (Charter F model verification).
  "if(a[0]==='debug'&&a[1]==='models'){console.log(JSON.stringify({models:[{slug:'gpt-5.6-luna',visibility:'list',supported_reasoning_levels:[{effort:'low'},{effort:'medium'},{effort:'high'}]},{slug:'gpt-5.6-terra',visibility:'hide',supported_reasoning_levels:[{effort:'medium'}]}]}));process.exit(0)}"+
  "if(a[0]!=='exec')process.exit(2);"+
+ // A builder that could start helper agents would run models the owner did not sign for.
+ "if(a[a.indexOf('agents.enabled=false')-1]!=='-c')process.exit(5);"+
  // Identity header as printed by the real Codex CLI (checked for every executor).
  "{const em=(a.find(x=>x.startsWith('model_reasoning_effort='))||'').match(/\"([a-z]+)\"/);"+
  "process.stderr.write('OpenAI Codex v0.0.0-fake\\n--------\\nworkdir: x\\nmodel: '+a[a.indexOf('-m')+1]+'\\nprovider: openai\\nreasoning effort: '+(em?em[1]:'?')+'\\n--------\\n');}"+

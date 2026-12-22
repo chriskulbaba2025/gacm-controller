@@ -27,6 +27,21 @@ export type PolicyPlanShape={model:string;reasoningEffort:string;executorPolicy?
 /** The established default executor. Anything else is a non-default executor and
  * inherits the restricted scope previously applied to Terra. */
 export const DEFAULT_EXECUTOR:Readonly<ExecutorChoice>=Object.freeze({model:'gpt-5.6-luna',reasoningEffort:'medium'});
+/** Models frozen into a new unsigned attached draft that names none. The owner still signs both. */
+const PREPARED_START:Readonly<ExecutorChoice>=Object.freeze({model:'gpt-6.2-sol',reasoningEffort:'medium'});
+const PREPARED_ESCALATION:Readonly<ExecutorChoice>=Object.freeze({model:'gpt-6.3-astra',reasoningEffort:'medium'});
+/** Escalates after the first independent FAIL, so a three-attempt tranche gets one Sol and at most two Astra attempts. */
+export function preparedExecutorPolicy(maxAttempts:readonly number[]):ExecutorPolicy{
+ return {schema:'GACM_EXECUTOR_POLICY_V1',start:{...PREPARED_START},
+  // A plan without a second attempt can never reach the escalation model, so do not ask the owner to sign for it.
+  ...(maxAttempts.some(n=>n>1)?{escalateTo:{...PREPARED_ESCALATION},escalateAfterFailures:1 as const}:{})};
+}
+/** What the owner is asked to approve. Plans without a policy keep the established wording. */
+export function describeExecutors(p:PolicyPlanShape):string{
+ const start=`model ${p.model}, effort ${p.reasoningEffort}`,x=p.executorPolicy;
+ if(!x?.escalateTo)return start;
+ return `${start}, moving to model ${x.escalateTo.model}, effort ${x.escalateTo.reasoningEffort} after ${x.escalateAfterFailures??1} failed independent check(s) in a tranche`;
+}
 const MODEL_ID=/^[a-z0-9][a-z0-9._-]{1,63}$/;
 const EFFORT=/^[a-z]{3,12}$/;
 
