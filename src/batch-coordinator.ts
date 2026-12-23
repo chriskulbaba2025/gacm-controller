@@ -201,13 +201,23 @@ export function assertPlan(plan:BatchPlan):void {
   if(plan.executionKind!==undefined&&(plan.executionKind!=='DETERMINISTIC_IDENTITY_V1'||plan.model!=='deterministic'||plan.reasoningEffort!=='none'||plan.executorPolicy!==undefined||!plan.existingWorkspace||!plan.projectAttachmentDigest||!plan.readinessProtocol||plan.verifierInputPolicy!=='GACM_REVIEWED_INPUT_MANIFEST_V1'||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined||plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||plan.tranches.some(t=>!t.forbiddenPaths.includes('**')||t.maxAttempts!==1)))throw Error('DETERMINISTIC_CLOSURE_SCOPE_DENIED');
   // Any non-default executor (Terra or any other model/effort), whether it starts the
   // tranche or is the signed escalation target, is an explicit signed-plan selection.
-  // Existing signed Luna batches are never escalated. Restrict non-default executors
-  // to the verified local product admission mechanism (previously Terra-only).
+  // Existing signed Luna batches are never escalated. Non-default executors remain
+  // restricted to verified local admission, with one single-model maintenance scope.
   if(!plan.executionKind&&usesNonDefaultExecutor(plan)){
     const scopeError=usesModel(plan,'gpt-5.6-terra')?'UNAUTHORIZED_TERRA_SCOPE':'UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE';
     const r=plan.readinessProtocol;
+    const restrictedRepository=/(?:^|[/:])(?:gacm-trial|gacm-controller|gacm-qualification-sandbox)(?:\.git)?$/i.test(plan.repository);
+    const maintenancePolicy=plan.executorPolicy;
+    // This is only plan-shape eligibility. The native path still verifies the signed
+    // attachment, canonical authority, workspace, readiness and one-shot approval.
+    const solMaintenance=plan.project==='charter-maintenance'&&
+      /^https:\/\/github\.com\/chriskulbaba2025\/gacm-controller(?:\.git)?$/i.test(plan.repository)&&
+      maintenancePolicy?.start.model==='gpt-6.2-sol'&&maintenancePolicy.start.reasoningEffort==='medium'&&
+      maintenancePolicy.escalateTo===undefined&&maintenancePolicy.escalateAfterFailures===undefined&&
+      plan.preparationProtocol==='GACM_CANONICAL_PREPARATION_V1'&&
+      plan.verifierInputPolicy==='GACM_REVIEWED_INPUT_MANIFEST_V1';
     if(!plan.projectAttachmentDigest||!plan.existingWorkspace||plan.businessDispatch!==undefined||plan.standingAuthority!==undefined||
-       plan.project==='charter-maintenance'||/(?:^|[/:])(?:gacm-trial|gacm-controller|gacm-qualification-sandbox)(?:\.git)?$/i.test(plan.repository)||
+       ((plan.project==='charter-maintenance'||restrictedRepository)&&!solMaintenance)||
        plan.maxProviderSpendUsd!==0||(plan.estimatedProviderSpendUsd??0)!==0||
        !r||r.schema!=='GACM_DESIGN_READINESS_PROTOCOL_V1'||!/^[a-f0-9]{64}$/.test(r.policyDigest)||
        r.receiptPath!=='plans/'+plan.batchId+'.readiness.json'||typeof r.policyPath!=='string'||!r.policyPath||

@@ -125,6 +125,40 @@ test('non-default executors keep the restricted scope (no controller repos, zero
  assert.throws(()=>assertPlan(plan(POLICY,{maxProviderSpendUsd:1})),/UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE/);
 });
 
+test('Sol Medium is eligible only for a canonical attached controller-maintenance plan',()=>{
+ const policy=preparedExecutorPolicy([1,1]);
+ const maintenance:Partial<BatchPlan>={
+  project:'charter-maintenance',repository:'https://github.com/chriskulbaba2025/gacm-controller.git',
+  preparationProtocol:'GACM_CANONICAL_PREPARATION_V1',verifierInputPolicy:'GACM_REVIEWED_INPUT_MANIFEST_V1',
+  ...policy.start
+ };
+ assert.doesNotThrow(()=>assertPlan(plan(policy,maintenance)));
+ assert.doesNotThrow(()=>assertPlan(plan(undefined,{...maintenance,...START})));
+ const denied=/UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE/;
+ const high={...policy.start,reasoningEffort:'high'};
+ assert.throws(()=>assertPlan(plan({...policy,start:high},{...maintenance,...high})),denied);
+ assert.throws(()=>assertPlan(plan({...policy,escalateTo:UP},maintenance)),denied);
+ assert.throws(()=>assertPlan(plan({...policy,escalateTo:UP,escalateAfterFailures:1},maintenance)),denied);
+ assert.throws(()=>assertPlan(plan({...policy,start:UP},{...maintenance,...UP})),denied);
+ for(const repository of ['https://github.com/other/gacm-controller.git',
+  'https://github.com/chriskulbaba2025/gacm-trial.git','https://github.com/owner/product.git',
+  'https://github.com/chriskulbaba2025/gacm-controller.git.invalid']){
+  assert.throws(()=>assertPlan(plan(policy,{...maintenance,repository})),denied);
+ }
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,project:'prysm'})),denied);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,maxProviderSpendUsd:1})),denied);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,estimatedProviderSpendUsd:1})),denied);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,existingWorkspace:undefined})),denied);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,preparationProtocol:undefined})),denied);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,verifierInputPolicy:undefined})),denied);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,governanceCommit:undefined})),/INVALID_ATTACHED_BATCH_AUTHORITY/);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,businessDispatch:'BUSINESS_MCP_V1'})),/INVALID_ATTACHED_BATCH_AUTHORITY/);
+ assert.throws(()=>assertPlan(plan(policy,{...maintenance,standingAuthority:{
+  schema:'GACM_STANDING_WORKFLOW_V1',governanceCommit:'c'.repeat(40),
+  governanceDigest:'d'.repeat(64),principalId:'12345678-1234-1234-1234-123456789012'
+ }})),/INVALID_ATTACHED_BATCH_AUTHORITY/);
+});
+
 test('prepared default: Sol starts, Astra gets at most two attempts, then the owner is asked',async()=>{
  const policy=preparedExecutorPolicy([3,3]),p=plan(policy,policy.start),used:string[]=[];
  const s=await new BatchCoordinator(adapters([{status:'FAIL'},{status:'FAIL'},{status:'FAIL'}],used),await store()).run(p);
