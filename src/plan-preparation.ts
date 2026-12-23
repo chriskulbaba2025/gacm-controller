@@ -4,6 +4,7 @@
  * actual reviewed, registered evidence before any prompt. */
 import {createHash} from 'node:crypto';
 import {UNTIL_OUTCOME} from './execution-timing.js';
+import {preparedExecutorPolicy} from './executor-policy.js';
 import path from 'node:path';
 import {canonical,frozenDigest,assertPlan,type BatchPlan} from './batch-coordinator.js';
 import {assertExecutableLaunchChecklist,LAUNCH_PROBES,registeredReadinessManifestPath,physicalReadinessPath,type ExecutableLaunchChecklist} from './operational-readiness.js';
@@ -30,6 +31,13 @@ export function buildNativePreparation(draft:BatchPlan,verifier:ExecutableLaunch
  if(plan.maxDurationSeconds===undefined&&plan.maxSessionDurationSeconds===undefined&&
     !plan.executionKind&&plan.projectAttachmentDigest&&!plan.businessDispatch&&!plan.standingAuthority&&
     plan.maxProviderSpendUsd===0&&!plan.approval.frozenDigest)plan.maxDurationSeconds=UNTIL_OUTCOME;
+ // Same rule for the models: fill them only when the draft names none. assertPlan below still
+ // refuses non-default executors for Charter's own repositories and any other restricted scope.
+ if(plan.model===undefined&&plan.reasoningEffort===undefined&&plan.executorPolicy===undefined&&
+    !plan.executionKind&&!plan.approval.frozenDigest){
+  plan.executorPolicy=preparedExecutorPolicy((plan.tranches??[]).map(t=>t.maxAttempts));
+  ({model:plan.model,reasoningEffort:plan.reasoningEffort}=plan.executorPolicy.start);
+ }
  plan.preparationProtocol='GACM_CANONICAL_PREPARATION_V1';
  if(!/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId))throw Error('PREPARATION_BATCH_ID_INVALID');
  if(plan.approval.authorityRecord!==plan.batchId)throw Error('PREPARATION_APPROVAL_IDENTITY_MISMATCH');

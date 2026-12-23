@@ -1,5 +1,6 @@
 import { generateKeyPairSync, sign, verify, createPublicKey } from "node:crypto";
 import { canonical, frozenDigest, assertPlan } from "../src/batch-coordinator.ts";
+import { describeExecutors } from "../src/executor-policy.ts";
 import { UNTIL_OUTCOME, approvalExpiryForSigning } from "../src/execution-timing.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -92,7 +93,7 @@ if(plan.objectiveBudget?.amendment){
 const rl = createInterface({ input, output });
 const answer = await rl.question(rehearsalOnly
   ? `REHEARSAL ONLY — batch ${plan.batchId} digest ${digest}. Type CANCEL to exit without signing or dispatching: `
-  : `Authorize signing frozen batch ${plan.batchId} digest ${digest}, model ${plan.model}, effort ${plan.reasoningEffort}. Type AUTHORIZE to continue: `);
+  : `Authorize signing frozen batch ${plan.batchId} digest ${digest}, ${describeExecutors(plan)}. Type AUTHORIZE to continue: `);
 rl.close();
 if (rehearsalOnly) {
   if (answer.trim() !== "CANCEL") throw new Error("OWNER_REHEARSAL_CANCEL_REQUIRED");

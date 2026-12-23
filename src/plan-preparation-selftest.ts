@@ -50,6 +50,27 @@ test('native CLI stages deterministic reviewed artifacts without creating execut
     assert.deepEqual(await readdir(path.join(authority,'proof')),[]);
    }finally{await save('draft-plan.json',p);}
   });
+  await t.test('native CLI freezes the default models only when the draft names none',async()=>{
+   const cli=async(name:string,change:(d:BatchPlan)=>void)=>{
+    const draft=structuredClone(p),staged=path.join(dir,name);change(draft);await save('draft-plan.json',draft);
+    const r=spawnSync(process.execPath,['--import','tsx','src/batch-cli.ts','prepare',input,staged],{cwd:process.cwd(),env:{...process.env,GACM_TRUSTED_AUTHORITY_ROOT:authority},encoding:'utf8',timeout:30000,windowsHide:true});
+    return {r,plan:r.status===0?JSON.parse(await readFile(path.join(staged,'plans',p.batchId+'.json'),'utf8')) as BatchPlan:undefined};
+   };
+   const unnamed=(d:BatchPlan)=>{Reflect.deleteProperty(d,'model');Reflect.deleteProperty(d,'reasoningEffort');for(const x of d.tranches)x.maxAttempts=3;};
+   try{
+    const made=await cli('staged-default-models',unnamed);
+    assert.equal(made.r.status,0,made.r.stderr||made.r.stdout);
+    assert.deepEqual([made.plan!.model,made.plan!.reasoningEffort],['gpt-6.2-sol','medium']);
+    assert.deepEqual(made.plan!.executorPolicy,{schema:'GACM_EXECUTOR_POLICY_V1',start:{model:'gpt-6.2-sol',reasoningEffort:'medium'},escalateTo:{model:'gpt-6.3-astra',reasoningEffort:'medium'},escalateAfterFailures:1});
+    assert.equal(made.plan!.approval.frozenDigest,frozenDigest(made.plan!));
+    const named=await cli('staged-named-model',()=>{});
+    assert.equal(named.plan!.model,'gpt-5.6-luna');assert.equal(named.plan!.executorPolicy,undefined);
+    const partial=await cli('staged-partial-model',d=>{Reflect.deleteProperty(d,'model');});
+    assert.match(partial.r.stderr,/UNAUTHORIZED_MODEL_OR_EFFORT/);
+    const charter=await cli('staged-charter-repo',d=>{unnamed(d);d.repository='https://github.com/example/gacm-controller.git';d.objectiveBudget={...d.objectiveBudget!,familyId:objectiveFamilyId(d)};});
+    assert.match(charter.r.stderr,/UNAUTHORIZED_NON_DEFAULT_EXECUTOR_SCOPE/);
+   }finally{await save('draft-plan.json',p);}
+  });
   await t.test('actual CLI prepares all artifacts; no authority or provider dispatch',async()=>{
    const r=spawnSync(process.execPath,['--import','tsx','src/batch-cli.ts','prepare',input,output],{cwd:process.cwd(),env:{...process.env,GACM_TRUSTED_AUTHORITY_ROOT:authority},encoding:'utf8',timeout:30000,windowsHide:true});
    assert.equal(r.status,0,r.stderr||r.stdout);
