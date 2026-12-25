@@ -15,7 +15,7 @@ import type {LinkedObservation,PriorHosting} from './vercel-linked-release.js';
 const sha=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const hash=/^[a-f0-9]{64}$/;
 const ID=/^[A-Za-z0-9][\w-]{2,100}$/;
-async function readLive(project:string,branch:string){
+export async function readLive(project:string,branch:string){
  assert.ok(ID.test(project)&&typeof branch==='string'&&branch.length>0&&branch.length<200&&!/[\s\x00-\x20\x7f]/.test(branch),'INVALID_BRANCH_OR_PROJECT');
  const store=attachedBatchStorage(),attachment=readProjectAttachment(project),info=await inspectAttachedBatchProject(project,branch);
  const {repositoryRoot,repository,governanceRepository}=attachment.record;
@@ -58,7 +58,7 @@ export async function recordVercelLinkedProject(project:string,branch:string){
  const h=await open(file,'wx',0o600);try{await h.writeFile(bytes);await h.sync()}finally{await h.close()}
  return {...o,observationDigest:id,observedAt:record.observedAt,releaseAuthorized:false};
 }
-async function priorRecord(proof:string,id:string){
+export async function priorRecord(proof:string,id:string){
  assert.match(id,hash,'VERCEL_OBSERVATION_DIGEST_REQUIRED');
  const raw=await protectedFile(proof,recordPath(proof,id));assert.equal(sha(raw),id,'VERCEL_OBSERVATION_DIGEST_DRIFT');
  const r=JSON.parse(raw.toString()) as RecordValue;

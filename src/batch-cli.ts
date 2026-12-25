@@ -123,6 +123,13 @@ async function main(){
   process.stdout.write(JSON.stringify({...s,...projection,continuation},null,2)+'\n');
   return;
  }
+ if(verb==='release-qualify-hosting'){
+  if(!arg1||arg2)throw Error('Usage: release-qualify-hosting <unsigned-publish-request.json>');
+  const {qualifyHosting}=await import('./release-native.js');
+  const result=await qualifyHosting(JSON.parse(await readFile(arg1,'utf8')));
+  console.log(JSON.stringify(result,null,2));
+  return;
+ }
  if(verb==='release-review'||verb==='release-sign'||verb==='release-run'){
   const {reviewRelease,signReviewedRelease,executeRelease}=await import('./release-native.js');
   if(!arg1)throw Error('Usage: release-review or release-run <request.json>; release-sign <request.json> <decision digest> <expiry UTC>');
