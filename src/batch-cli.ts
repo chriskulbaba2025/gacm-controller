@@ -1,7 +1,7 @@
 /** Local native CLI: one signed approval runs the whole bounded sequence. */
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {runApprovedBatch,inspectAttachedBatchProject,runNextScheduledProduct,continuationReadinessCurrent} from './batch-live.js';
+import {runApprovedBatch,inspectSharedMaintenance,inspectAttachedBatchProject,runNextScheduledProduct,continuationReadinessCurrent} from './batch-live.js';
 import {type BatchPlan} from './batch-coordinator.js';
 import {batchProjectConfig} from './config.js';
 import {batchProofLocation,buildReliabilityStatus,loadBoundBatchState} from './batch-proof.js';
@@ -121,6 +121,37 @@ async function main(){
    deadline:deadline===null?null:new Date(deadline).toISOString(),
    evidenceRefs:s.accepted.flatMap(x=>x.evidenceRefs)});
   process.stdout.write(JSON.stringify({...s,...projection,continuation},null,2)+'\n');
+  return;
+ }
+ if(verb==='release-review'||verb==='release-sign'||verb==='release-run'){
+  const {reviewRelease,signReviewedRelease,executeRelease}=await import('./release-native.js');
+  if(!arg1)throw Error('Usage: release-review or release-run <request.json>; release-sign <request.json> <decision digest> <expiry UTC>');
+  const request=JSON.parse(await readFile(arg1,'utf8'));
+  const result=verb==='release-review'?await reviewRelease(request):verb==='release-run'?await executeRelease(request):
+   await signReviewedRelease(request,arg2??'',process.argv[5]??'');
+  process.stdout.write(JSON.stringify(result,null,2)+'\n');
+  return;
+ }
+ if(verb==='release-reconcile'){
+  const {reconcileRelease}=await import('./release-native.js');
+  if(!arg1||!arg2)throw Error('Usage: release-reconcile <project> <release-id>');
+  const result=await reconcileRelease(arg1,arg2);
+  process.stdout.write(JSON.stringify(result,null,2)+'\n');
+  if(result.status==='HOLD')process.exitCode=2;
+  return;
+ }
+ if(verb==='governance-sync'){
+  const {syncGovernance}=await import('./governance-sync.js');
+  const [repo,approved,staged,mode]=process.argv.slice(3);
+  if(!repo||!approved||!staged||mode!==undefined&&mode!=='--apply')throw Error('Usage: governance-sync <clean governance checkout> <approved commit> <prepared snapshot> [--apply]');
+  const result=await syncGovernance(repo,approved,staged,mode==='--apply');
+  process.stdout.write(JSON.stringify(result,null,2)+'\n');
+  return;
+ }
+ if(verb==='maintenance-status'){
+  const status=await inspectSharedMaintenance();
+  process.stdout.write(JSON.stringify(status,null,2)+'\n');
+  if(!status.current)process.exitCode=2;
   return;
  }
  if(verb==='attach-info'){

@@ -25,6 +25,7 @@ import {batchProofLocation,loadBoundBatchState,evaluateReliabilityEvidenceReuse}
 import {executeNextProductPlan,type SchedulePolicy} from './product-scheduling.js';
 import {configuredBusinessTransport,consumeBusinessTicket} from './business-dispatch.js';
 import {frozenDigest,assertPlan} from './batch-coordinator.js';
+import {requireSharedCurrentness,sharedMaintenance} from './shared-maintenance.js';
 import {verifyStandingApproval,claimStandingInvocation} from './standing-approval.js';
 import {assertTrustedStandingStorage} from './trusted-storage.js';
 import {assertOperationalReadiness,executorBlocked,validateReadinessReceipt,assertLaunchProbeResult,physicalReadinessPath} from './operational-readiness.js';
@@ -481,7 +482,7 @@ export class LiveAdapters implements BatchAdapters{
    if(authority.commit!==p.governanceCommit||authority.digest!==p.governanceDigest)
     throw Error('ATTACHED_GOVERNANCE_SCOPE_DRIFT');
    const governanceHead=await git(cfg.root,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
-   if(governanceHead.split(/\s+/)[0]!==p.governanceCommit)throw Error('ATTACHED_GOVERNANCE_CURRENTNESS_HOLD');
+   requireSharedCurrentness(authority.commit,governanceHead.split(/\s+/)[0]);
    await git(cfg.root,'check-ref-format','refs/heads/'+p.approvedBranch);
    const [remote,remoteHead]=await Promise.all([
     git(cfg.root,'remote','get-url','origin'),git(cfg.root,'ls-remote','origin','refs/heads/'+p.approvedBranch)]);
@@ -1158,8 +1159,17 @@ export async function inspectAttachedBatchProject(project:string,branch?:string)
  const projectInfo=await inspectProjectAttachment(project,branch);
  const authority=await readCanonicalAuthority(attachedBatchStorage().authority);
  const head=await git(projectInfo.repositoryRoot,'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
- if(head.split(/\s+/)[0]!==authority.commit)throw Error('ATTACHED_GOVERNANCE_CURRENTNESS_HOLD');
- return {...projectInfo,governanceCommit:authority.commit,governanceDigest:authority.digest};
+ const maintenance=requireSharedCurrentness(authority.commit,head.split(/\s+/)[0]);
+ return {...projectInfo,governanceCommit:authority.commit,governanceDigest:authority.digest,maintenance};
+}
+
+/** One read-only diagnosis shared across apps, including before a new plan exists. */
+export async function inspectSharedMaintenance(){
+ const authority=await readCanonicalAuthority(attachedBatchStorage().authority);
+ const remote=await git(controllerRoot(),'ls-remote','https://github.com/chriskulbaba2025/gacm-trial.git','refs/heads/main');
+ const [head,ref]=remote.trim().split(/\s+/);
+ if(ref!=='refs/heads/main'||!/^[a-f0-9]{40}$/.test(head))throw Error('GOVERNANCE_CURRENTNESS_UNAVAILABLE');
+ return sharedMaintenance(authority.commit,head);
 }
 
 /** Shared, owner-protected launch admission. This proves the verifier and
