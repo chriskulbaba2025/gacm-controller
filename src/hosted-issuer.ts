@@ -29,11 +29,30 @@ export async function captureProvider(team:string,project:string,deployment:stri
   account.billing.plan==='pro'&&account.billing.currency?.toUpperCase()==='USD','HOSTED_OWNER_BILLING_REQUIRED');
  const {period,invoiceItems}=account.billing;
  const periodStart=new Date(period.start).toISOString(),periodEnd=new Date(period.end).toISOString();
- const date=(n:number)=>new Date(n).toISOString().slice(0,10);
+ const date=(n:number)=>new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Los_Angeles'}).format(n);
  const asOf=new Date().toISOString();
- const charges=read('usage','--format','json','--from',date(period.start),'--to',date(Date.now()));
+ const charges=read('usage','--format','json','--from',date(period.start),'--to',date(Date.parse(asOf)),'--breakdown','daily');
  assert.ok(charges.context===account.slug&&charges.pricingUnit==='USD'&&charges.period.from===periodStart&&
   Date.parse(charges.period.to)>=Date.parse(asOf)&&Date.parse(asOf)<period.end&&charges.chargeCount>0,'HOSTED_PERIOD_DRIFT');
+ // A requested interval is not a provider watermark. Require an actual
+ // itemized bucket for every billing day including the current partial day.
+ // The signed residual risk covers delayed charges, not missing days.
+ const days=charges.breakdown?.data;
+ const observed=Date.parse(asOf);
+ const queryEnd=Date.parse(charges.period.to);
+ assert.ok(period.start<=observed&&observed<period.end&&queryEnd<=period.end&&
+  charges.breakdown.period==='daily'&&Array.isArray(days)&&days.length>0,'HOSTED_CYCLE_INVALID');
+ const dates=new Set<string>();
+ let dailyTotal=0;
+ for(const day of days){
+  assert.ok(!dates.has(day.periodKey)&&day.services.length&&Number.isFinite(day.totals.effectiveCost));
+  dates.add(day.periodKey);
+  dailyTotal+=day.totals.effectiveCost;
+ }
+ for(let day=Date.parse(date(period.start));day<=Date.parse(date(observed));day+=86400000){
+  assert.ok(dates.delete(new Date(day).toISOString().slice(0,10)),'HOSTED_USAGE_DAY_MISSING');
+ }
+ assert.ok(!dates.size&&Math.abs(dailyTotal-charges.totals.effectiveCost)<1e-8,'HOSTED_USAGE_BUCKET_DRIFT');
  const meteredCostsUsd:number[]=[];
  let total=0;
  for(const item of charges.services){
@@ -57,13 +76,23 @@ export async function captureProvider(team:string,project:string,deployment:stri
   live.targets.production.id===deployment&&d.id===deployment&&d.projectId===project&&(d.ownerId??d.teamId)===team&&
   d.readyState==='READY'&&d.target==='production'&&d.gitSource.type==='github'&&d.gitSource.repoId===live.link.repoId&&
   !d.deletedAt&&!d.archivedAt,'HOSTED_PRIOR_UNAVAILABLE');
+ // Vercel Instant Rollback requires prior assignment to a production domain.
+ // Verify the alias API independently of the deployment's alias list.
+ const assignments=productionDomains.map((domain:string)=>{
+  assert.match(domain,/^[a-z0-9.-]+$/);
+  const alias=get('/v4/aliases/'+domain+'?teamId='+team);
+  assert.ok(alias.alias===domain&&alias.projectId===project&&alias.deploymentId===deployment&&
+   alias.deployment?.id===deployment&&Number.isSafeInteger(alias.updatedAt)&&alias.updatedAt<=Date.now()&&
+   !alias.deletedAt,'HOSTED_ALIAS_HISTORY_UNPROVEN');
+  return {domain,projectId:alias.projectId,deploymentId:alias.deploymentId,assignedAt:alias.updatedAt};
+ });
  const validUntil=new Date(Math.min(period.end,Date.parse(asOf)+3600000)).toISOString();
  const usage={teamId:team,asOf,periodStart,periodEnd,currency:'USD',includedAllocationUsd,meteredCostsUsd,
-  chargeCount:charges.chargeCount,usdPerCpuMinute,reportedThrough:charges.period.to};
+  chargeCount:charges.chargeCount,usdPerCpuMinute,queryEnd:charges.period.to,lastProviderDay:days.at(-1).periodKey,delayedMetering:true};
  const {type,repoId,sha,ref}=d.gitSource;
  const recovery={id:d.id,projectId:project,teamId:team,readyState:d.readyState,target:d.target,
   gitSource:{type,repoId,sha,ref},routingTargetId:live.targets.production.id,productionDomains,
-  operatorRole:account.membership.role,operation:'instant-rollback',buildCount:0,validUntil};
+  assignments,operatorRole:account.membership.role,operation:'instant-rollback',buildCount:0,validUntil};
  return {usage,recovery};
 }
 

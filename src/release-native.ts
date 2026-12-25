@@ -180,7 +180,9 @@ export async function signReviewedRelease(r:Request,expected:string,expiry:strin
 export async function executeRelease(r:Request){
  const store=attachedBatchStorage(),proof=store.proof;
  validateReleaseRequest(r);
- const unlock=await acquireExecutionLock(proof,'release-execute-'+sha(r.releaseId).slice(0,32));
+ // acquireExecutionLock admits exactly one writer for the entire proof root.
+ // Keep it from pendingTarget through durable claim and conditional dispatch.
+ const unlock=await acquireExecutionLock(proof,'release-execute-production');
  try{
   const x=await source(r),target=idPath(proof,r.releaseId);
   await pendingTarget(proof,x.scope);

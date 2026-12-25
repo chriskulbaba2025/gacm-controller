@@ -69,7 +69,9 @@ export async function bindHosting(proof:string,s:Scope,refs:HostedRequest){
   billing.maxBuildMinutes*billing.maxBuildCpus*billing.usdPerCpuMinute<=q.estimatedBuildUsd&&
   billing.project===q.project&&billing.candidate===q.candidate&&billing.tree===q.tree,'HOSTED_METERING_EVIDENCE_REQUIRED');
  assert.ok(usage.chargeCount>0&&usage.usdPerCpuMinute===billing.usdPerCpuMinute&&
-  Date.parse(usage.reportedThrough)>=Date.parse(q.measuredAt)&&billing.maxBuildCpus===30&&
+  Date.parse(usage.periodStart)<=Date.parse(q.measuredAt)&&Date.parse(q.measuredAt)<Date.parse(usage.periodEnd)&&
+  Date.parse(usage.queryEnd)<=Date.parse(usage.periodEnd)&&usage.delayedMetering===true&&
+  usage.lastProviderDay===new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Los_Angeles'}).format(Date.parse(q.measuredAt))&&billing.maxBuildCpus===30&&
   billing.maxBuildMinutes===45&&recovery.operatorRole==='OWNER','HOSTED_OPERATOR_SOURCE_DRIFT');
  const before=prior.observation;
  assert.ok('prior' in before&&before.prior&&'deployedRef' in before&&
@@ -99,7 +101,7 @@ export async function bindHosting(proof:string,s:Scope,refs:HostedRequest){
  assert.ok(latest.periodStart===usage.periodStart&&latest.periodEnd===usage.periodEnd&&
   latest.includedAllocationUsd===q.includedUsd&&latest.usdPerCpuMinute===billing.usdPerCpuMinute&&
   latest.meteredCostsUsd.reduce((sum,cost)=>sum+cost,0)===q.usedUsd&&
-  latest.chargeCount===usage.chargeCount&&Date.parse(q.validUntil)<=Date.parse(fresh.recovery.validUntil)&&
+  latest.lastProviderDay===usage.lastProviderDay&&latest.chargeCount===usage.chargeCount&&Date.parse(q.validUntil)<=Date.parse(fresh.recovery.validUntil)&&
   canonical({...fresh.recovery,validUntil:q.validUntil})===canonical(recovery),'HOSTED_PROVIDER_SOURCE_DRIFT');
  const decision=hostedDecision(s,refs,prior.observation,x.observation,q,repoId,Date.now());
  return {...decision,capacityReadback:billing.sourceDigest,recoveryReadback:rollback.sourceDigest,
