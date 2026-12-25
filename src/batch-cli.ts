@@ -148,6 +148,15 @@ async function main(){
   process.stdout.write(JSON.stringify(result,null,2)+'\n');
   return;
  }
+ if(verb==='vercel-link-status'||verb==='vercel-link-record'||verb==='vercel-hosted-settle'){
+  const {inspectVercelLinkedProject,recordVercelLinkedProject,settleVercelLinkedProject}=await import('./vercel-linked-native.js');
+  if(!arg1||!arg2)throw Error('Usage: vercel-link-status|vercel-link-record <project> <production-branch>; vercel-hosted-settle <project> <production-branch> <expected-commit> <expected-domain> <prior-observation-digest>');
+  const result=verb==='vercel-link-status'?await inspectVercelLinkedProject(arg1,arg2):verb==='vercel-link-record'?await recordVercelLinkedProject(arg1,arg2):
+   await settleVercelLinkedProject(arg1,arg2,process.argv[5]??'',process.argv[6]??'',process.argv[7]??'');
+  process.stdout.write(JSON.stringify(result,null,2)+'\n');
+  if(result.status!=='PASS')process.exitCode=2;
+  return;
+ }
  if(verb==='maintenance-status'){
   const status=await inspectSharedMaintenance();
   process.stdout.write(JSON.stringify(status,null,2)+'\n');
