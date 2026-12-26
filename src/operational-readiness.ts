@@ -22,7 +22,11 @@ const comparable=(v:string)=>process.platform==="win32"?path.normalize(v).toLowe
 const samePath=(a:string,b:string)=>comparable(a)===comparable(b);
 const denied=()=>new Error("OPERATIONAL_READINESS_SYMLINK_DENIED");
 
+import {matchesIndependentReviewer} from './reviewer-binding.js';
 export type ReadinessPlan = {
+  executionKind?:'DETERMINISTIC_IDENTITY_V1';
+  independentReviewer?:{model:'gpt-6.2-sol';effort:'medium'};
+
   schema: string; batchId: string; startSha: string; approvedBranch: string;
   project: string; repository: string; originalObjective?: string; requiredCriteria?: string[]; governanceCommit?: string; continuation?: { schema:string; parentStatePath:string; parentStateSha256:string; priorContinuation?: {statePath:string;stateSha256:string}; verifiedHandoff?:unknown };
   preparationProtocol?:'GACM_CANONICAL_PREPARATION_V1';
@@ -146,7 +150,7 @@ export async function validateReadinessReceipt(plan: ReadinessPlan, authorityRoo
  review.noDevelopmentDispatch!==true||review.verdict!=="PASS"||review.score!==r.score||stable(review.hardGates)!==stable(r.hardGates)||
  !Array.isArray(review.findings)||review.findings.some((x:any)=>x.severity==="CRITICAL"||x.severity==="HIGH")||
  reviewReceipt.validation!=="PASS"||reviewReceipt.status?.code!==0||reviewReceipt.planDigest!==r.planDigest||
- reviewReceipt.model!==plan.model||reviewReceipt.effort!==plan.reasoningEffort||reviewReceipt.reviewResultHash!==r.reviewResultSha256||
+ !matchesIndependentReviewer(plan,reviewReceipt)||reviewReceipt.reviewResultHash!==r.reviewResultSha256||
  reviewReceipt.reviewScore!==r.score||reviewReceipt.reviewVerdict!=="PASS"||reviewReceipt.developmentDispatched!==false)
  throw Error("READINESS_INDEPENDENT_EVIDENCE_INVALID");
  // Select the evidence contract from the frozen plan, never from the

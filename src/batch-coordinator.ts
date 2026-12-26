@@ -37,7 +37,10 @@ export type FrozenTranche = {
 };
 export type SignedExistingWorkspace = {workspacePath:string;executionBranch:string;bindingSha256:string;initialCandidateDigest:string};
 export type StandingAuthority = {schema:'GACM_STANDING_WORKFLOW_V1';governanceCommit:string;governanceDigest:string;principalId:string};
+import {assertReviewerBinding} from './reviewer-binding.js';
 export type BatchPlan = {
+  independentReviewer?:{model:'gpt-6.2-sol';effort:'medium'};
+
   schema: 'GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1';
   batchId: string; project: string; repository: string; startSha: string; approvedBranch: string;
   existingWorkspace?: SignedExistingWorkspace;
@@ -177,6 +180,7 @@ export function frozenDigest(plan:BatchPlan):string {
   return createHash('sha256').update(canonical(frozen)).digest('hex');
 }
 export function assertPlan(plan:BatchPlan):void {
+  assertReviewerBinding(plan);
   if(plan.schema!=='GACM_PREAPPROVED_SEQUENTIAL_BATCH_V1'|| !/^[A-Za-z0-9._-]{3,120}$/.test(plan.batchId))
     throw Error('INVALID_BATCH_ID');
   if(!plan.project||!plan.repository||!plan.approvedBranch|| !/^[a-f0-9]{40}$/.test(plan.startSha))
