@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {canonical} from './batch-coordinator.js';
 import type {Scope} from './production-admission.js';
-import {githubName} from './vercel-linked-release.js';
+import {githubName,commit,cliSource,row,validId} from './vercel-linked-release.js';
 
 export const digest=(x:unknown)=>createHash('sha256').update(canonical(x)).digest('hex');
 const hex=/^[0-9a-f]{64}$/;
@@ -23,13 +23,13 @@ export function hostedDecision(s:Scope,refs:HostedRequest,prior:unknown,current:
  assert.equal(canonical(prior),canonical(current),'HOSTED_LIVE_DRIFT');
  const o=prior as {repository:string;remoteSha:string;branch:string;status:string;autoAssignCustomDomains:boolean;
    linkStatus:string;reason:string;repoId:number;teamId:string;projectId:string;productionBranch:string;
-   prior:import('./vercel-linked-release.js').PriorHosting;deployedRef:string;plan:string;
+   prior:import('./vercel-linked-release.js').PriorHosting;deployedRef:string|null;plan:string;
    authority:{project:string;repository:string;governanceRepository:string;projectAttachmentDigest:string;governanceCommit:string;governanceDigest:string;branch:string;startSha:string}
  };
  const a=o.authority;
  assert.ok(typeof q==='object'&&q!==null&&Array.isArray(q.domains)&&q.domains.every(d=>typeof d==='string'),'HOSTED_TYPED_QUALIFICATION');
  assert.ok(s.action==='publish'&&s.provider_id==='github'&&s.environment==='production'&&o.linkStatus==='PASS'&&o.autoAssignCustomDomains===true&&
-   ['DEPLOYED_REF_MISMATCH_ROLLBACK_IDENTITY_HOLD','REMOTE_AND_HOSTED_SOURCE_DIFFER','LINK_AND_CURRENT_SOURCE_VERIFIED'].includes(o.reason)&&
+   ['CLI_ROUTING_PRIOR_ONLY','DEPLOYED_REF_MISMATCH_ROLLBACK_IDENTITY_HOLD','REMOTE_AND_HOSTED_SOURCE_DIFFER','LINK_AND_CURRENT_SOURCE_VERIFIED'].includes(o.reason)&&
    a.project===s.project&&!!a.governanceRepository&&a.repository===s.repository&&githubName(s.repository)===o.repository&&
    a.projectAttachmentDigest===s.attachment_digest&&a.governanceCommit===s.governance_commit&&a.governanceDigest===s.governance_digest&&
    a.startSha===s.current_authoritative_sha&&o.remoteSha===a.startSha&&a.branch===o.productionBranch&&
@@ -49,7 +49,9 @@ export function hostedDecision(s:Scope,refs:HostedRequest,prior:unknown,current:
    [q.includedUsd,q.usedUsd,q.estimatedBuildUsd].every(n=>Number.isFinite(n)&&n>=0&&n<=Number.MAX_SAFE_INTEGER)&&q.estimatedBuildUsd>0&&
    q.includedUsd-q.usedUsd>=q.estimatedBuildUsd&&start<=now&&now<end&&end-start<=86400000,'HOSTED_COST_OR_RECOVERY_UNPROVEN');
  assert.ok(o.prior.productionDomains.length>0&&o.prior.productionDomains.every(x=>typeof x==='string'&&x.length>0)&&
-  o.prior.deploymentId&&o.deployedRef&&o.prior.gitCommit&&o.teamId&&o.projectId,'HOSTED_MISSING_PRIOR');
+  validId(o.prior.deploymentId,'dpl')&&(o.prior.source==='cli'?
+   o.reason==='CLI_ROUTING_PRIOR_ONLY'&&o.status==='HOLD'&&o.deployedRef===null&&cliSource(row(o.prior))&&o.prior.gitCommit===undefined:
+   o.reason!=='CLI_ROUTING_PRIOR_ONLY'&&o.deployedRef&&commit(o.prior.gitCommit))&&o.teamId&&o.projectId,'HOSTED_MISSING_PRIOR');
  return {schema:'HOSTED_LINKED_DECISION_V1',refs,qualification:q,prior:o.prior,priorRef:o.deployedRef,branch:a.branch,
   sourceRefEquivalent:o.deployedRef===a.branch&&o.prior.gitCommit===o.remoteSha,githubRollbackPermitted:false,
   team:o.teamId,project:o.projectId,repository:o.repository,repoId:o.repoId,authority:a,

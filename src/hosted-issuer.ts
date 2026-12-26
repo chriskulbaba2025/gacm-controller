@@ -5,6 +5,7 @@ import path from 'node:path';
 import {canonical} from './batch-coordinator.js';
 import {physicalAttachmentPath} from './project-authority-registry.js';
 import {recordVercelLinkedProject,priorRecord} from './vercel-linked-native.js';
+import {cliSource,readProductionRoutes,recoveryMatches,commit} from './vercel-linked-release.js';
 import {digest,type Qualification} from './hosted-decision.js';
 
 async function retain(proof:string,value:unknown){
@@ -68,30 +69,22 @@ export async function captureProvider(team:string,project:string,deployment:stri
  const live=get('/v9/projects/'+project+'?teamId='+team);
  const d=get('/v13/deployments/'+deployment+'?teamId='+team);
  const domains=get('/v9/projects/'+project+'/domains?teamId='+team);
- const productionDomains=domains.domains.filter((row:{gitBranch?:string;redirect?:string;customEnvironmentId?:string})=>row.gitBranch==null&&row.redirect==null&&row.customEnvironmentId==null).map((x:{name:string;verified:boolean;gitBranch?:string})=>{
-  assert.ok(x.verified===true&&!x.gitBranch&&d.alias.includes(x.name),'HOSTED_DOMAIN_UNPROVEN');
-  return x.name;
- }).sort();
- assert.ok(!domains.pagination?.next&&productionDomains.length&&live.id===project&&live.accountId===team&&
+ const assignments=readProductionRoutes(team,project,deployment,domains,get);
+ const productionDomains=assignments.map(x=>x.domain);
+ const upload=cliSource(d),git=d.gitSource;
+ assert.ok(live.id===project&&live.accountId===team&&live.link.type==='github'&&
   live.targets.production.id===deployment&&d.id===deployment&&d.projectId===project&&(d.ownerId??d.teamId)===team&&
-  d.readyState==='READY'&&d.target==='production'&&d.gitSource.type==='github'&&d.gitSource.repoId===live.link.repoId&&
-  !d.deletedAt&&!d.archivedAt,'HOSTED_PRIOR_UNAVAILABLE');
- // Vercel Instant Rollback requires prior assignment to a production domain.
- // Verify the alias API independently of the deployment's alias list.
- const assignments=productionDomains.map((domain:string)=>{
-  assert.match(domain,/^[a-z0-9.-]+$/);
-  const alias=get('/v4/aliases/'+domain+'?teamId='+team);
-  assert.ok(alias.alias===domain&&alias.projectId===project&&alias.deploymentId===deployment&&
-   alias.deployment?.id===deployment&&Number.isSafeInteger(alias.updatedAt)&&alias.updatedAt<=Date.now()&&
-   !alias.deletedAt,'HOSTED_ALIAS_HISTORY_UNPROVEN');
-  return {domain,projectId:alias.projectId,deploymentId:alias.deploymentId,assignedAt:alias.updatedAt};
- });
+  [d.ownerId,d.teamId].every(v=>v===undefined||v===team)&&d.aliasAssigned===true&&
+  (d.alias==null||(Array.isArray(d.alias)&&(!d.alias.length||productionDomains.every(x=>d.alias.includes(x)))))&&
+  d.readyState==='READY'&&d.target==='production'&&d.deletedAt==null&&d.archivedAt==null&&
+  (upload||(d.source!=='cli'&&git?.type==='github'&&git.repoId===live.link.repoId&&commit(git.sha)&&typeof git.ref==='string'&&git.ref)),
+  'HOSTED_PRIOR_UNAVAILABLE');
  const validUntil=new Date(Math.min(period.end,Date.parse(asOf)+3600000)).toISOString();
  const usage={teamId:team,asOf,periodStart,periodEnd,currency:'USD',includedAllocationUsd,meteredCostsUsd,
   chargeCount:charges.chargeCount,usdPerCpuMinute,queryEnd:charges.period.to,lastProviderDay:days.at(-1).periodKey,delayedMetering:true};
- const {type,repoId,sha,ref}=d.gitSource;
+ const identity=upload??{gitSource:{type:git.type,repoId:git.repoId,sha:git.sha,ref:git.ref}};
  const recovery={id:d.id,projectId:project,teamId:team,readyState:d.readyState,target:d.target,
-  gitSource:{type,repoId,sha,ref},routingTargetId:live.targets.production.id,productionDomains,
+  ...identity,routingTargetId:live.targets.production.id,productionDomains,
   assignments,operatorRole:account.membership.role,operation:'instant-rollback',buildCount:0,validUntil};
  return {usage,recovery};
 }
@@ -111,12 +104,11 @@ export async function issueHosted(proof:string,app:string,branch:string,candidat
  const first=await readLive(app,branch);
  assert.equal(proof,first.store.proof);
  const o=first.observation;
- assert.ok(o.linkStatus==='PASS'&&'prior' in o&&o.prior&&'deployedRef' in o);
+ assert.ok(o.linkStatus==='PASS'&&o.autoAssignCustomDomains===true&&o.reason!=='PRODUCTION_CONFIGURATION_HOLD'&&'prior' in o&&o.prior&&'deployedRef' in o);
  const {teamId:team,projectId:project,repoId,prior}=o;
  const deployment=prior.deploymentId,domains=prior.productionDomains;
  const {usage,recovery,usageId,recoveryId}=await preserveProvider(proof,team,project,deployment);
- assert.ok(recovery.gitSource.repoId===repoId&&recovery.gitSource.sha===prior.gitCommit&&
-  recovery.gitSource.ref===o.deployedRef&&canonical(domains)===canonical(recovery.productionDomains));
+ assert.ok(recoveryMatches(prior,o.deployedRef,repoId,recovery)&&canonical(domains)===canonical(recovery.productionDomains));
  const {asOf:measuredAt,periodStart,periodEnd,includedAllocationUsd:includedUsd,usdPerCpuMinute}=usage;
  const {validUntil}=recovery;
  const usedUsd=usage.meteredCostsUsd.reduce((sum,x)=>sum+x,0);

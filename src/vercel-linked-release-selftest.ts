@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {observeVercelLinkedProject as observe,checkVercelLinkedSettlement as settle} from './vercel-linked-release.js';
+import {readProductionRoutes,recoveryMatches,observeVercelLinkedProject as observe,checkVercelLinkedSettlement as settle} from './vercel-linked-release.js';
 
 const sha='a'.repeat(40),old='b'.repeat(40);
 function fixture(org:string,repo:string,repoId:number){
@@ -14,6 +14,42 @@ function fixture(org:string,repo:string,repoId:number){
    gitSource:{type:'github',repoId,ref:'main',sha}},productionDomains};
 }
 for(const app of [fixture('orchard','pears',12),fixture('harbor','boats',34)]){
+ test('HOSTED-ROUTING-01 '+app.repository,()=>{
+  const {orgId,projectId}=app.binding,id='dpl_prior',createdAt=100;
+  const d={...app.deployment,id,alias:[],source:'cli',gitSource:null,createdAt};
+  const project={...app.project,targets:{production:{id}}};
+  const routesFor=(patch:object={},last:unknown=project)=>readProductionRoutes(orgId,projectId,id,app.domains,url=>{
+   if(url==='/v9/projects/'+projectId+'?teamId='+orgId)return last;
+   const name=url.split('/')[3]!.split('?')[0]!;
+   assert.ok(app.productionDomains.includes(name));
+   assert.equal(url,'/v4/aliases/'+name+'?teamId='+orgId);
+   return {alias:name,projectId,deploymentId:id,deployment:{id},updatedAt:200,...patch};
+  });
+  const routes=routesFor(),input={...app,project,deployment:d,routes};
+  const result=observe(input);
+  assert.equal(result.status,'HOLD');assert.equal(result.reason,'CLI_ROUTING_PRIOR_ONLY');
+  assert.ok('prior' in result&&result.prior);assert.equal(result.prior.gitCommit,undefined);
+  const prior=result.prior;
+  const manual=observe({...input,project:{...project,autoAssignCustomDomains:false}});
+  assert.equal(manual.reason,'PRODUCTION_CONFIGURATION_HOLD');
+  assert.ok('prior' in manual);assert.deepEqual(manual.prior,prior);
+  assert.equal(manual.status,'HOLD');
+  assert.ok(recoveryMatches(prior,null,app.project.link.repoId,d));
+  for(const patch of [{id:'dpl_other'},{createdAt:101},{source:'git'},{gitSource:app.deployment.gitSource}])
+   assert.ok(!recoveryMatches(prior,null,app.project.link.repoId,{...d,...patch}));
+  for(const patch of [{deployment:{id:'dpl_else'}},{deploymentId:'dpl_else'},{teamId:'team_else'},{projectId:'prj_else'},
+   {alias:'else.test'},{redirect:'else.test'},{deletedAt:100},{updatedAt:0},{updatedAt:Date.now()+99999}])
+   assert.throws(()=>routesFor(patch),/HOSTED_ALIAS_HISTORY_UNPROVEN/);
+  assert.throws(()=>routesFor({},app.project),/HOSTED_TARGET_DRIFT/);
+  for(const patch of [{routes:undefined},{routes:routes.slice(1)},{routes:[routes[0]!,routes[0]!]},{routes:routes.map(a=>({...a,projectId:'prj_other'}))},
+   ...[{source:'unknown'},{deletedAt:100},{archivedAt:100},{createdAt:0},{alias:['wrong.example.org']},{gitSource:app.deployment.gitSource}].map(x=>({deployment:{...d,...x}}))])
+   assert.ok(!('prior' in observe({...input,...patch})));
+  const name=app.productionDomains[0]!;
+  assert.equal(settle(input,sha,name,prior).status,'HOLD');
+  assert.equal(settle(app,sha,name,prior).status,'PASS');
+  assert.equal(settle(app,old,name,prior).status,'HOLD');
+  assert.equal(settle({...app,deployment:{...app.deployment,alias:[]},routes:routes.map(r=>({...r,deploymentId:app.deployment.id}))},sha,name,prior).status,'PASS');
+ });
  test(app.repository+' authoritative project and deployment source',()=>{
   const current=observe(app);assert.equal(current.status,'PASS');assert.equal(current.linkStatus,'PASS');
   assert.equal(current.executionAuthorized,false);assert.equal(current.zeroSpendAdmission,'HOLD');assert.equal(current.usageProof,'NOT_ESTABLISHED');

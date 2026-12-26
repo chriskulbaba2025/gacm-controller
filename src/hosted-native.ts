@@ -1,3 +1,4 @@
+import {recoveryMatches} from './vercel-linked-release.js';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -76,8 +77,7 @@ export async function bindHosting(proof:string,s:Scope,refs:HostedRequest){
  const before=prior.observation;
  assert.ok('prior' in before&&before.prior&&'deployedRef' in before&&
   recovery.id===q.deployment&&recovery.projectId===q.project&&recovery.teamId===q.team&&recovery.readyState==='READY'&&
-  recovery.target==='production'&&recovery.gitSource?.type==='github'&&recovery.gitSource.repoId===q.repoId&&
-  recovery.gitSource.sha===before.prior.gitCommit&&recovery.gitSource.ref===before.deployedRef&&
+  recovery.target==='production'&&recoveryMatches(before.prior,before.deployedRef,q.repoId,recovery)&&
   recovery.routingTargetId===q.deployment&&recovery.operation==='instant-rollback'&&recovery.buildCount===0&&
   recovery.validUntil===q.validUntil&&canonical(recovery.productionDomains)===canonical(q.domains),'HOSTED_EXACT_ROLLBACK_REQUIRED');
  // Only operator-qualified, separately captured proof is admissible. Never infer credit from plan.

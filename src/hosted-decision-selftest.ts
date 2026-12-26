@@ -39,6 +39,17 @@ for(const app of [fixture('orchard','pears',12),fixture('harbor','boats',34)]){
    measuredAt:new Date(now-1000).toISOString(),validUntil:new Date(now+60000).toISOString(),
    billingEvidence:'c'.repeat(64),rollbackEvidence:'f'.repeat(64),includedUsd:20,usedUsd:5,estimatedBuildUsd:4,
    rollback:'VERIFIED_OWNER_INSTANT_ROUTING_ONLY',currency:'USD',builds:1,upgrades:false,additionalServices:false};
+  const cli={...o,status:'HOLD',reason:'CLI_ROUTING_PRIOR_ONLY',deployedRef:null,
+   prior:{deploymentId:deployed.id,productionDomains:q.domains,source:'cli',createdAt:100}};
+  const routed=hostedDecision(scope,refs,cli,structuredClone(cli),q,repoId,now);
+  assert.equal(routed.priorRef,null);assert.equal(routed.sourceRefEquivalent,false);
+  assert.equal(routed.githubRollbackPermitted,false);assert.equal(routed.executionAuthorized,false);
+  for(const change of [{autoAssignCustomDomains:false},{reason:'PRODUCTION_CONFIGURATION_HOLD'},{deployedRef:'main'},{reason:'LINK_AND_CURRENT_SOURCE_VERIFIED'},{status:'PASS'},
+   {prior:{...cli.prior,gitCommit:old}},{prior:{...cli.prior,createdAt:0}}]){
+   const bad={...cli,...change};
+   assert.throws(()=>hostedDecision(scope,refs,bad,bad,q,repoId,now));
+  }
+  assert.throws(()=>hostedDecision(scope,refs,cli,{...cli,prior:{...cli.prior,createdAt:101}},q,repoId,now));
   const decision=hostedDecision(scope,refs,o,structuredClone(o),q,repoId,now);
   assert.equal(decision.prior.gitCommit,old);assert.equal(decision.priorRef,'previous/ref');
   assert.equal(decision.zeroSpendGuaranteed,false);assert.equal(decision.executionAuthorized,false);

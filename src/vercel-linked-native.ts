@@ -9,7 +9,7 @@ import {canonical} from './batch-coordinator.js';
 import {attachedBatchStorage,physicalAttachmentPath,readProjectAttachment} from './project-authority-registry.js';
 import {inspectAttachedBatchProject} from './batch-live.js';
 import {protectedFile} from './release-evidence.js';
-import {checkVercelLinkedSettlement,commit,githubName,hold,observeVercelLinkedProject,row,validId} from './vercel-linked-release.js';
+import {readProductionRoutes,checkVercelLinkedSettlement,commit,githubName,hold,observeVercelLinkedProject,row,validId} from './vercel-linked-release.js';
 import type {LinkedObservation,PriorHosting} from './vercel-linked-release.js';
 
 const sha=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
@@ -38,7 +38,8 @@ export async function readLive(project:string,branch:string){
  const id=row(row(provider.targets).production).id;
  const deployment=validId(id,'dpl')?get('/v13/deployments/'+id+'?teamId='+orgId):undefined;
  const domains=get('/v9/projects/'+projectId+'/domains?teamId='+orgId);
- const input:LinkedObservation={repository,branch,remoteSha:info.startSha,binding,team,project:provider,deployment,domains};
+ const routes=validId(id,'dpl')?readProductionRoutes(orgId,projectId,id,domains,get):undefined;
+ const input:LinkedObservation={routes,repository,branch,remoteSha:info.startSha,binding,team,project:provider,deployment,domains};
  const latest=await inspectAttachedBatchProject(project,branch);
  assert.ok(latest.projectAttachmentDigest===attachment.digest&&latest.startSha===info.startSha&&latest.governanceCommit===info.governanceCommit&&latest.governanceDigest===info.governanceDigest,'ATTACHED_CURRENTNESS_DRIFT');
  return {store,authority,input,observation:{...observeVercelLinkedProject(input),authority}};
